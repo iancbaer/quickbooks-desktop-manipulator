@@ -4,9 +4,10 @@ Offline tests for QBD Bridge. They never start or contact QuickBooks.
 
 .DESCRIPTION
 Covers request building, policy, idempotency, response parsing and the MCP and
-HTTP message handling. Every test company points at a file that does not exist
-and at an interop path that does not exist, so no code path here can reach the
-QuickBooks SDK. Needs nothing beyond Windows PowerShell 5.1.
+HTTP message handling, then runs the write-safety, authorization and CLI
+subprocess regression suites in separate processes. Base cases use nonexistent
+company/interop paths; regression suites replace SDK/session code with stubs.
+No QuickBooks installation is needed. Uses Windows PowerShell 5.1.
 
 Exit code 0 when all tests pass, 1 otherwise.
 #>
@@ -305,7 +306,31 @@ Test-Case 'the HTTP token is stored encrypted and read back' {
     Assert-True (-not $stored.Contains($token)) 'not stored in clear text'
 }
 
-Remove-Item -LiteralPath $testHome -Recurse -Force -ErrorAction SilentlyContinue
+$temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+$resolvedHome = [IO.Path]::GetFullPath($testHome)
+if (-not $resolvedHome.StartsWith($temporaryRoot, [StringComparison]::OrdinalIgnoreCase) -or
+    [IO.Path]::GetFileName($resolvedHome) -notlike 'qbd-bridge-tests-*') { throw 'Unsafe base-test cleanup path.' }
+if (Test-Path -LiteralPath $resolvedHome) { Remove-Item -LiteralPath $resolvedHome -Recurse -Force }
 Write-Host ''
-Write-Host "$script:passed passed, $script:failed failed"
-if ($script:failed -gt 0) { exit 1 }
+Write-Host "Base tests: $script:passed passed, $script:failed failed"
+
+# Each suite owns module mocks and may call exit. Isolate it in a child process
+# so failures never skip the remaining suites or contaminate their module state.
+$suitePassed = 0
+$suiteFailed = 0
+$powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+foreach ($suite in 'Write-Safety.Tests.ps1', 'Authorization.Tests.ps1', 'Cli-Timeout.Tests.ps1') {
+    Write-Host ''
+    Write-Host $suite
+    try {
+        $suitePath = Join-Path $PSScriptRoot $suite
+        if (-not (Test-Path -LiteralPath $suitePath -PathType Leaf)) { throw "Required test suite is missing: $suite" }
+        & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $suitePath
+        if ($LASTEXITCODE -ne 0) { throw "Suite exited with code $LASTEXITCODE." }
+        $suitePassed++
+    }
+    catch { $suiteFailed++; Write-Host "  FAIL  $suite`: $($_.Exception.Message)" }
+}
+Write-Host ''
+Write-Host "Offline results: $script:passed base checks passed, $script:failed failed; $suitePassed regression suites passed, $suiteFailed failed."
+if ($script:failed -gt 0 -or $suiteFailed -gt 0) { exit 1 }

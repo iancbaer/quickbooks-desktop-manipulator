@@ -7,13 +7,14 @@ QBD Bridge command line. Run it through qbd.cmd so it uses Windows PowerShell 5.
   qbd doctor                       check the setup without contacting QuickBooks
   qbd companies                    list configured companies
   qbd authorize -Company <key>     one-time approval inside QuickBooks (interactive)
+  qbd authorize -Company <key> -RequestOnly  request approval without console prompts
   qbd verify -Company <key>        prove unattended access works
   qbd call -Tool <name> [-ArgumentsJson '<json>' | -ArgumentsFile <path>]
   qbd mcp                          MCP server on stdio, for AI agents
   qbd serve [-Port <n>]            local HTTP API
   qbd token-new                    create the HTTP token and print it once
   qbd idempotency-clear -Company <key> -Key <idempotencyKey>
-  qbd worker                       internal; started by mcp and serve
+  qbd worker                       internal; started by call, mcp and serve
 #>
 param(
     [Parameter(Position = 0)][string]$Command = 'help',
@@ -22,7 +23,8 @@ param(
     [string]$ArgumentsJson,
     [string]$ArgumentsFile,
     [string]$Key,
-    [int]$Port = 0
+    [int]$Port = 0,
+    [switch]$RequestOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,6 +43,21 @@ function Write-QbdOut {
     $writer.Flush()
 }
 
+function Invoke-QbdCliTool {
+    param([string]$Name, $Arguments)
+    $config = Get-QbdConfig
+    try {
+        $outcome = Invoke-QbdFrontEndTool -Config $config -ScriptPath $scriptPath -Tool $Name -Arguments $Arguments
+        Write-QbdOut $outcome.Json
+    }
+    finally {
+        # A one-shot call must release its worker even when a warm session is configured.
+        $cleanupSeconds = [int][Math]::Max(0, [Math]::Min(120, [double]$config.requestTimeoutSeconds))
+        Stop-QbdWorker -Graceful -GracefulTimeoutSeconds $cleanupSeconds
+    }
+    if (-not $outcome.Ok) { exit 1 }
+}
+
 try {
     switch ($Command) {
         'help' { Get-Help $scriptPath | Out-String | Write-Host }
@@ -51,14 +68,15 @@ try {
             if (-not $report.ok) { exit 1 }
         }
         'companies' { Write-QbdOut (Invoke-QbdTool -Config (Get-QbdConfig) -Name 'qbd_list_companies' -Arguments $null) }
-        'authorize' { Write-QbdOut (ConvertTo-QbdJson (Invoke-QbdAuthorization -Config (Get-QbdConfig) -CompanyKey $Company)) }
-        'verify' { Write-QbdOut (ConvertTo-QbdJson (Invoke-QbdVerification -Config (Get-QbdConfig) -CompanyKey $Company)) }
+        'authorize' {
+            if ($RequestOnly) { Invoke-QbdCliTool -Name 'qbd_authorization' -Arguments @{ company = $Company; action = 'request' } }
+            else { Write-QbdOut (ConvertTo-QbdJson (Invoke-QbdAuthorization -Config (Get-QbdConfig) -CompanyKey $Company)) }
+        }
+        'verify' { Invoke-QbdCliTool -Name 'qbd_authorization' -Arguments @{ company = $Company; action = 'verify' } }
         'call' {
             if (-not $Tool) { throw (New-QbdError 'invalid_request' 'call needs -Tool.') }
             $text = if ($ArgumentsFile) { [IO.File]::ReadAllText($ArgumentsFile) } elseif ($ArgumentsJson) { $ArgumentsJson } else { '{}' }
-            $config = Get-QbdConfig
-            try { Write-QbdOut (Invoke-QbdTool -Config $config -Name $Tool -Arguments (ConvertFrom-QbdJson $text)) }
-            finally { [void](Close-QbdSession -Config $config) }
+            Invoke-QbdCliTool -Name $Tool -Arguments (ConvertFrom-QbdJson $text)
         }
         'mcp' { Start-QbdMcpServer -Config (Get-QbdConfig) -ScriptPath $scriptPath }
         'serve' { Start-QbdHttpServer -Config (Get-QbdConfig) -ScriptPath $scriptPath -Port $Port }

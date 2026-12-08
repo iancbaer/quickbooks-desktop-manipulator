@@ -43,7 +43,7 @@ worker process  -- owns the QuickBooks session
 QuickBooks Desktop  -- opens the company file with the approved unattended login
 ```
 
-The worker is separate because a QuickBooks SDK call cannot be cancelled, and a dialog in the QuickBooks window can block one forever. If a call passes `requestTimeoutSeconds`, the front end ends the worker and starts a new one for the next call. It never terminates QuickBooks.
+The worker is separate because a QuickBooks SDK call cannot be cancelled, and a dialog in the QuickBooks window can block one forever. MCP, HTTP, `qbd call`, `qbd verify`, and `qbd authorize -RequestOnly` use this worker. If a call passes `requestTimeoutSeconds`, the front end ends the worker and starts a new one for the next call. It never terminates QuickBooks. One-off CLI calls release their worker before exiting and return a nonzero exit code for failed tool results, including QuickBooks error responses.
 
 ## Setup
 
@@ -79,6 +79,8 @@ The worker is separate because a QuickBooks SDK call cannot be cancelled, and a 
    .\qbd.cmd authorize -Company sandbox
    ```
 
+   Agents can use the `qbd_authorization` tool's `status`, `request`, and `verify` actions without console prompts. The CLI equivalents are `authorize -Company sandbox -RequestOnly`, then `verify -Company sandbox` after closing QuickBooks normally. The normal QuickBooks Application Certificate still requires approval; only a successful closed-QuickBooks proof marks the company authorized. See [agent-driven approval](docs/AUTHORIZATION.md#agent-driven-approval).
+
 5. Connect an agent. For an MCP client, register this command:
 
    ```json
@@ -102,6 +104,7 @@ The worker is separate because a QuickBooks SDK call cannot be cancelled, and a 
 | Tool | What it does |
 | --- | --- |
 | `qbd_list_companies` | Configured companies, access level, whether approved. |
+| `qbd_authorization` | Inspect approval status, request the QuickBooks certificate, or verify access with QuickBooks closed. |
 | `qbd_list_operations` | Named operations and their fields. |
 | `qbd_operation` | One named operation, such as `customer.query`, `invoice.add`, `journal_entry.add`, `report.general_detail`. Fields in any order. |
 | `qbd_query` | Any QBXML query or report request. Refuses everything that is not a query. |
@@ -116,7 +119,7 @@ The worker is separate because a QuickBooks SDK call cannot be cancelled, and a 
 - **Default-deny classification.** Only requests whose name ends in `QueryRq` count as reads. Anything else, including request types the bridge has never seen, is treated as a write.
 - **Deletes, voids and merges are off** unless the company has `allowDelete: true`.
 - **Optional allow and deny lists** per company (`allowRequests`, `denyRequests`).
-- **Idempotency keys are required** for every change. A retry with the same key returns the first result instead of posting twice. If a call was sent and no answer came back, the key locks and the bridge reports `outcome_unknown` until someone checks QuickBooks and clears it.
+- **Idempotency keys are required** for every change. Concurrent calls with the same key are serialized, and a retry returns the first result, including its failure status and warnings, instead of posting twice. If a call was sent and no answer came back, the key locks and the bridge reports `outcome_unknown` until someone checks QuickBooks and clears it.
 - **Dry run.** `dryRun: true` returns the exact QBXML without sending it.
 - **Audit log.** Every call is logged to `audit\YYYY-MM.jsonl` in the data folder. For changes, the exact request and response XML are kept too.
 - **No rollback exists in QuickBooks Desktop.** A call with several requests is not a transaction. The bridge defaults to `stopOnError` and warns when a multi-request call partly fails.
@@ -144,7 +147,7 @@ These order tables were written from the QBXML reference and have not been check
 & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
 ```
 
-The tests are offline. Their companies point at files that do not exist, so they cannot reach QuickBooks.
+This runs the base tests plus separate write-safety, authorization, and CLI subprocess suites. They cover concurrent retries, failed-result replay, interrupted result persistence, approval verification, timeouts, exit codes, and worker cleanup. Base cases use nonexistent company and SDK paths; regression suites replace SDK/session code with stubs. No QuickBooks installation or company data is needed. The same suite runs on Windows in GitHub Actions for pushes and pull requests.
 
 ## License
 

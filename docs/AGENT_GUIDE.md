@@ -7,6 +7,24 @@
 3. For a change, call once with `dryRun: true` if you are unsure of the request, then send it with an `idempotencyKey`.
 4. Read every response's `statusSeverity`. `ok: true` on the result means no response had severity `Error`.
 
+## Authorizing a company (`qbd_authorization`)
+
+Use this tool when the user has authorized setting up access to the configured company. `status` is local and does not contact QuickBooks:
+
+```json
+{ "company": "sandbox", "action": "status" }
+```
+
+If already approved, close QuickBooks normally and call `verify`. Otherwise open the exact returned path as QuickBooks Admin, then start `action: "request"`. Complete QuickBooks' normal Application Certificate for the returned application identity, choosing always/unattended access and the intended QuickBooks user. The request waits for the dialog with a timeout, so use an asynchronous tool call or background CLI process if you must also operate the desktop. The bridge does not enter Admin credentials or approve permission dialogs itself.
+
+The request returns `PendingVerification`, not authorization. Close QuickBooks normally and call:
+
+```json
+{ "company": "sandbox", "action": "verify" }
+```
+
+Only a successful proof started with QuickBooks closed, followed by error-free session cleanup and normal QuickBooks exit, returns `authorized: true`. Failed fresh verification invalidates the current authorization flag while retaining historical proof and failure details. If the application name, path, configured permissions, Windows user, or computer changes, the previous enrollment is no longer current. Repeat per file; never infer access to other companies. A separately authorized desktop agent may operate the normal Admin certificate/settings for this company; the bridge itself does not automate those controls. See [the authorization guide](AUTHORIZATION.md) for certificate details, timeout recovery, and CLI equivalents.
+
 ## Named operations (`qbd_operation`)
 
 ```json
@@ -79,6 +97,8 @@ Large lists: use QuickBooks iterators. Send `"attributes": { "iterator": "Start"
 
 - Every call that changes data needs `idempotencyKey`. Name the business action: `"bill-vendor42-inv889"`.
 - Same key, same request: the bridge returns the first result with `replayed: true` and sends nothing.
+- Replays preserve the original `ok` value. A failed write stays failed on retry; inspect `original.responses` for its QuickBooks statuses.
+- Concurrent callers sharing the same bridge data folder and company key serialize each idempotency key. If another call still owns it, wait and retry the same key; do not clear it or invent a replacement key.
 - Same key, different request: `idempotency_key_reused`.
 - QuickBooks does not roll back. In a multi-request call, earlier successes stay applied when a later request fails. Prefer one change per call.
 - `Mod` requests need the current `EditSequence`. If someone edited the record since you read it, QuickBooks returns status 3200; query again and retry with a new key.
@@ -106,10 +126,16 @@ Failures return `{ "ok": false, "error": { "code", "message", "hint" } }`.
 | `not_a_query` | `qbd_query` got a request that changes data. | Use `qbd_write`. |
 | `read_only_company`, `destructive_not_allowed`, `request_denied` | The company's policy forbids this. | Stop. Only an administrator can change the config. Do not look for another route. |
 | `idempotency_key_required`, `idempotency_key_reused` | Key missing or already used for something else. | Supply a correct key. |
+| `idempotency_busy` | Another process is using this key. | Wait for it to finish, then retry the same key. An active key cannot be cleared. |
+| `idempotency_record_invalid` | The saved key record is empty and its outcome cannot be established. | Check QuickBooks before an administrator clears it; do not resend under a new key. |
 | `outcome_unknown` | A change was sent and no result came back. | Query QuickBooks to see whether it applied. Report to a person. Do not resend under a new key without checking. |
 | `timeout` | QuickBooks did not answer in time; a dialog may be open. | For a read, retry later. For a change, treat as `outcome_unknown`. |
 | `busy` | Another bridge process holds QuickBooks. | Retry shortly. |
 | `company_file_missing` | The configured file is not reachable. | Report to a person. |
+| `quickbooks_not_running` | Authorization request needs the configured company open as Admin. | Open the exact path from authorization status, then request again. |
+| `quickbooks_still_open` | Verification did not start with QuickBooks closed. | Close it normally, then verify again. |
+| `verification_cleanup_failed` | The query succeeded but session cleanup or normal QuickBooks exit did not. | Inspect the reported cleanup errors and QuickBooks window, close normally, and verify again. |
+| `wrong_company_open` | The SDK session path differs from the configured file. | Stop and open the exact configured path. No authorization proof is recorded. |
 | `quickbooks_sdk_error` | QuickBooks refused the connection or the XML; `hresult` and `hint` say why. | `0x80040400` is a QBXML parse error: fix element names or order. Approval errors need `qbd authorize`. |
 
 ## HTTP

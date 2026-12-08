@@ -33,11 +33,47 @@ function Get-QbdIdempotencyPath {
     return (Join-Path $Config.home ("idempotency\$CompanyKey\" + (Get-QbdSha256 $Key) + '.json'))
 }
 
+function Enter-QbdIdempotencyLock {
+    # Serialize the entire check/claim/send/record cycle, independently of a warm
+    # QuickBooks session. The path scopes the key to its data folder; Global also
+    # protects callers running in another Windows logon session. Mutex ownership
+    # is reentrant, so journal helpers can safely run inside an engine-held lock.
+    param($Config, [string]$CompanyKey, [string]$Key, [int]$TimeoutMilliseconds = -1)
+    $path = [IO.Path]::GetFullPath((Get-QbdIdempotencyPath $Config $CompanyKey $Key)).ToLowerInvariant()
+    $mutex = New-Object Threading.Mutex($false, ('Global\QbdBridge.Idempotency.' + (Get-QbdSha256 $path)))
+    if ($TimeoutMilliseconds -lt 0) { $TimeoutMilliseconds = [Math]::Max(0, [int]$Config.lockWaitSeconds * 1000) }
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne($TimeoutMilliseconds) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) {
+            throw (New-QbdError 'idempotency_busy' "Another call is using idempotencyKey '$Key'." 'Wait for that call to finish, then retry with the same key. Do not clear an active key.')
+        }
+        return $mutex
+    }
+    catch { $mutex.Dispose(); throw }
+}
+
+function Exit-QbdIdempotencyLock {
+    param([Threading.Mutex]$Lock)
+    if ($null -eq $Lock) { return }
+    try { $Lock.ReleaseMutex() }
+    finally { $Lock.Dispose() }
+}
+
 function Get-QbdIdempotencyRecord {
     param($Config, [string]$CompanyKey, [string]$Key)
-    $path = Get-QbdIdempotencyPath $Config $CompanyKey $Key
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
-    return (ConvertFrom-QbdJson ([IO.File]::ReadAllText($path)))
+    $lock = Enter-QbdIdempotencyLock $Config $CompanyKey $Key
+    try {
+        $path = Get-QbdIdempotencyPath $Config $CompanyKey $Key
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+        $record = ConvertFrom-QbdJson ([IO.File]::ReadAllText($path))
+        if ($null -eq $record) {
+            throw (New-QbdError 'idempotency_record_invalid' "The record for idempotencyKey '$Key' is empty." 'Its outcome cannot be established. Query QuickBooks before an administrator clears the key; do not resend under a new key.')
+        }
+        return $record
+    }
+    finally { Exit-QbdIdempotencyLock $lock }
 }
 
 function Set-QbdIdempotencyRecord {
@@ -50,13 +86,32 @@ function Set-QbdIdempotencyRecord {
         updatedAt     = (Get-Date).ToUniversalTime().ToString('o')
         resultJson    = $ResultJson
     }
-    Write-QbdTextFile -Path (Get-QbdIdempotencyPath $Config $CompanyKey $Key) -Text (ConvertTo-QbdJson $record)
+    $lock = Enter-QbdIdempotencyLock $Config $CompanyKey $Key
+    try {
+        # Never truncate the existing pending record while recording completion.
+        # A killed worker leaves either the old pending record or the full result.
+        $path = Get-QbdIdempotencyPath $Config $CompanyKey $Key
+        $temporaryPath = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            Write-QbdTextFile -Path $temporaryPath -Text (ConvertTo-QbdJson $record)
+            if ([IO.File]::Exists($path)) { [IO.File]::Replace($temporaryPath, $path, [NullString]::Value) }
+            else { [IO.File]::Move($temporaryPath, $path) }
+        }
+        finally { if ([IO.File]::Exists($temporaryPath)) { [IO.File]::Delete($temporaryPath) } }
+    }
+    finally { Exit-QbdIdempotencyLock $lock }
 }
 
 function Remove-QbdIdempotencyRecord {
     param($Config, [string]$CompanyKey, [string]$Key)
-    $path = Get-QbdIdempotencyPath $Config $CompanyKey $Key
-    if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+    # Administrative clear must not erase a claim belonging to an in-flight call.
+    # Engine cleanup is reentrant and can remove its own unsent request safely.
+    $lock = Enter-QbdIdempotencyLock $Config $CompanyKey $Key -TimeoutMilliseconds 0
+    try {
+        $path = Get-QbdIdempotencyPath $Config $CompanyKey $Key
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+    }
+    finally { Exit-QbdIdempotencyLock $lock }
 }
 
 function Get-QbdEnrollment {

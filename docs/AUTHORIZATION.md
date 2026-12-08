@@ -4,7 +4,7 @@ This procedure has not yet been run with this application. It is built on what m
 
 ## What QuickBooks requires
 
-QuickBooks Desktop decides per company file which applications may connect. Only the QuickBooks **Admin** user can grant access, in a dialog inside QuickBooks. An application cannot grant itself access, and the bridge does not try to: it requests the grant, a person approves it once, and from then on the bridge logs in by itself.
+QuickBooks Desktop decides per company file which applications may connect. Only the QuickBooks **Admin** user can grant access, in a dialog inside QuickBooks. The bridge requests that normal grant; it cannot grant itself access. A person, or a desktop-capable agent acting with the user's explicit authorization, completes the QuickBooks approval. After a successful closed-company proof, the bridge logs in unattended.
 
 QuickBooks ties the grant to all of these. Change any one and the grant no longer applies:
 
@@ -38,6 +38,32 @@ Repeat the proof at any time:
 ```powershell
 .\qbd.cmd verify -Company <key>
 ```
+
+Verification refuses to run while QuickBooks is open. A successful query against an already-open company is never recorded as unattended authorization.
+Verification also requires session cleanup without errors and QuickBooks to exit normally. It marks the enrollment `VerificationPending` before the SDK call, so a worker timeout cannot leave an earlier success advertised as current. A failed fresh verification marks it `VerificationFailed`, retaining the earlier proof and new failure for diagnosis without continuing to advertise `authorized: true`.
+
+## Agent-driven approval
+
+Agents do not need to answer console prompts. Use `qbd_authorization` through MCP, HTTP, or `qbd call`, one configured company at a time:
+
+1. Call `{"company":"sandbox","action":"status"}`. This returns the exact file path, application name, requested permissions, recorded proof, and next step without contacting QuickBooks. An old record whose identity no longer matches the configuration is not treated as authorized.
+2. If the file is already approved, close QuickBooks normally and go directly to `verify`. Otherwise open the returned path in QuickBooks as **Admin**. Obtain any required Admin login from the authorized operator; the bridge never handles or stores the password.
+3. Start `{"company":"sandbox","action":"request"}`. This uses the explicit configured path and requests the normal Application Certificate. Complete the certificate in QuickBooks for the named application, granting **always/unattended access** and selecting the intended QuickBooks user. The call waits for that dialog, subject to `requestTimeoutSeconds`; run it as a background process or asynchronous tool call when the same agent must operate the desktop. No `Read-Host` input is required.
+4. The request returns `PendingVerification`, with `authorized: false`. Close QuickBooks normally, then call `{"company":"sandbox","action":"verify"}`. Only a successful explicit-path read started with QuickBooks closed produces `Authorized` and `authorized: true`.
+
+CLI equivalents for the last two phases:
+
+```powershell
+.\qbd.cmd authorize -Company sandbox -RequestOnly
+# Close QuickBooks normally after approval completes.
+.\qbd.cmd verify -Company sandbox
+```
+
+Both commands use the timeout worker. If `request` times out after the certificate was approved, first inspect the QuickBooks window, close it normally, and run `verify`; approval may already have persisted. A timeout never means the file was authorized. The bridge does not automatically click certificate dialogs, enter passwords, alter existing application permissions, or terminate QuickBooks. Repeat the same flow separately for every company; an approval for one file is not reused for another.
+
+`request` permits the required open Admin company even when `refuseIfQuickBooksRunning` is enabled. That preference remains unchanged for ordinary data calls.
+
+A separately authorized desktop agent may operate the normal Admin certificate and Integrated Applications settings for the requested company, just as an authorized operator would. It must confirm the exact company and application identity, apply only the requested access, and complete the closed-company verification afterward. This UI permission is supplied by the user, not inferred from an SDK error or from access to another company. Passwords remain outside the bridge.
 
 ### Which QuickBooks user to pick
 

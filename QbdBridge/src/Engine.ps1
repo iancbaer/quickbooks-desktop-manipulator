@@ -57,108 +57,118 @@ function Invoke-QbdCompanyRequest {
         }
     }
 
-    if ($changesData) {
-        if ([string]::IsNullOrWhiteSpace($IdempotencyKey)) {
-            throw (New-QbdError 'idempotency_key_required' 'A call that changes data needs an idempotencyKey.' 'Choose a unique key for this business action, for example "invoice-2026-0042". Reuse the same key when retrying the same action.')
-        }
-        $existing = Get-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey
-        if ($null -ne $existing) {
-            if ($existing.requestSha256 -ne $requestSha) {
-                throw (New-QbdError 'idempotency_key_reused' "idempotencyKey '$IdempotencyKey' was already used for a different request." 'Use a new key for a new action.')
-            }
-            if ($existing.state -eq 'complete') {
-                return [ordered]@{
-                    ok = $true; replayed = $true; company = $CompanyKey; kind = $kind
-                    note = 'This exact request already completed under this idempotencyKey. Nothing was sent again; original is the first result.'
-                    idempotencyKey = $IdempotencyKey; completedAt = $existing.updatedAt
-                    original = ConvertFrom-QbdJson $existing.resultJson
-                }
-            }
-            throw (New-QbdError 'outcome_unknown' "An earlier attempt with idempotencyKey '$IdempotencyKey' was sent but its result was never recorded. QuickBooks may or may not have applied it." 'Query QuickBooks to see whether the record exists. If it does not, an administrator can run "qbd idempotency-clear" for this key and you can retry.')
-        }
-        Set-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey $requestSha 'pending' $null
-    }
-
-    $callId = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $sent = $false
-    $envelope = $null
-    $responseXml = $null
-    $coldStart = $null
-    $failure = $null
+    $idempotencyLock = $null
     try {
-        $session = Open-QbdSession -Config $Config -Company $company
-        $coldStart = $session.ColdStart
-        $envelope = Format-QbdEnvelope $Doc $session.Version
-        $sent = $true
-        $responseXml = $session.Processor.ProcessRequest($session.Ticket, $envelope)
-        $session.LastUsed = Get-Date
-    }
-    catch { $failure = $_ }
+        if ($changesData) {
+            if ([string]::IsNullOrWhiteSpace($IdempotencyKey)) {
+                throw (New-QbdError 'idempotency_key_required' 'A call that changes data needs an idempotencyKey.' 'Choose a unique key for this business action, for example "invoice-2026-0042". Reuse the same key when retrying the same action.')
+            }
+            $idempotencyLock = Enter-QbdIdempotencyLock $Config $CompanyKey $IdempotencyKey
+            $existing = Get-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey
+            if ($null -ne $existing) {
+                if ($existing.requestSha256 -ne $requestSha) {
+                    throw (New-QbdError 'idempotency_key_reused' "idempotencyKey '$IdempotencyKey' was already used for a different request." 'Use a new key for a new action.')
+                }
+                if ($existing.state -eq 'complete') {
+                    $original = ConvertFrom-QbdJson $existing.resultJson
+                    $replay = [ordered]@{
+                        ok = [bool](Get-QbdProp $original 'ok' $false); replayed = $true; company = $CompanyKey; kind = $kind
+                        note = 'This exact request already completed under this idempotencyKey. Nothing was sent again; original is the first result.'
+                        idempotencyKey = $IdempotencyKey; completedAt = $existing.updatedAt
+                        original = $original
+                    }
+                    $originalWarnings = Get-QbdProp $original 'warnings'
+                    if ($null -ne $originalWarnings) { $replay.warnings = $originalWarnings }
+                    return $replay
+                }
+                throw (New-QbdError 'outcome_unknown' "An earlier attempt with idempotencyKey '$IdempotencyKey' was sent but its result was never recorded. QuickBooks may or may not have applied it." 'Query QuickBooks to see whether the record exists. If it does not, an administrator can run "qbd idempotency-clear" for this key and you can retry.')
+            }
+            Set-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey $requestSha 'pending' $null
+        }
 
-    $savePayload = ($Config.auditPayloads -eq 'all') -or ($Config.auditPayloads -eq 'writes' -and $changesData)
-    if ($null -ne $failure) {
-        $errorObject = ConvertTo-QbdErrorObject $failure
-        # Not sent, or rejected by the QuickBooks XML parser: nothing was applied, so a retry is safe.
-        $nothingApplied = (-not $sent) -or ((Get-QbdProp $errorObject 'hresult') -eq '0x80040400')
-        if ($changesData -and $nothingApplied) { Remove-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey }
-        $payload = if ($savePayload -and $envelope) { Save-QbdAuditPayload $Config $CompanyKey $callId $envelope $null } else { $null }
+        $callId = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $sent = $false
+        $envelope = $null
+        $responseXml = $null
+        $coldStart = $null
+        $failure = $null
+        try {
+            $session = Open-QbdSession -Config $Config -Company $company
+            $coldStart = $session.ColdStart
+            $envelope = Format-QbdEnvelope $Doc $session.Version
+            $sent = $true
+            $responseXml = $session.Processor.ProcessRequest($session.Ticket, $envelope)
+            $session.LastUsed = Get-Date
+        }
+        catch { $failure = $_ }
+
+        $savePayload = ($Config.auditPayloads -eq 'all') -or ($Config.auditPayloads -eq 'writes' -and $changesData)
+        if ($null -ne $failure) {
+            $errorObject = ConvertTo-QbdErrorObject $failure
+            # Not sent, or rejected by the QuickBooks XML parser: nothing was applied, so a retry is safe.
+            $nothingApplied = (-not $sent) -or ((Get-QbdProp $errorObject 'hresult') -eq '0x80040400')
+            if ($changesData -and $nothingApplied) { Remove-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey }
+            $payload = if ($savePayload -and $envelope) { Save-QbdAuditPayload $Config $CompanyKey $callId $envelope $null } else { $null }
+            Write-QbdAudit $Config ([ordered]@{
+                    callId = $callId; tool = $Tool; company = $CompanyKey; kind = $kind; requests = $names; requestSha256 = $requestSha
+                    idempotencyKey = $IdempotencyKey; ok = $false; sent = $sent; error = $errorObject; payload = $payload
+                    durationMs = [int]$timer.ElapsedMilliseconds
+                })
+            [void](Close-QbdSession -Config $Config)
+            if ($changesData -and -not $nothingApplied) {
+                $unknown = New-QbdError 'outcome_unknown' ("The request was sent but QuickBooks did not return a result: " + $errorObject.message) 'QuickBooks may or may not have applied it. Query QuickBooks before retrying. The idempotencyKey stays locked until an administrator clears it.'
+                throw $unknown
+            }
+            throw $failure
+        }
+
+        try { $parsed = ConvertFrom-QbdResponse -Xml $responseXml -IncludeRawReport $IncludeRawReport }
+        catch {
+            # QuickBooks answered but the answer could not be read. Keep the raw text; for a
+            # write the idempotency record stays pending so a retry cannot double-apply.
+            $unreadable = $_
+            $payload = Save-QbdAuditPayload $Config $CompanyKey $callId $envelope $responseXml
+            Write-QbdAudit $Config ([ordered]@{
+                    callId = $callId; tool = $Tool; company = $CompanyKey; kind = $kind; requests = $names; requestSha256 = $requestSha
+                    idempotencyKey = $IdempotencyKey; ok = $false; sent = $true; error = (ConvertTo-QbdErrorObject $unreadable); payload = $payload
+                    durationMs = [int]$timer.ElapsedMilliseconds
+                })
+            [void](Close-QbdSession -Config $Config)
+            throw $unreadable
+        }
+        $result = [ordered]@{
+            ok = $parsed.ok; company = $CompanyKey; kind = $kind; callId = $callId
+            qbxmlVersion = $session.Version; responses = $parsed.responses
+        }
+        if ($changesData) { $result.idempotencyKey = $IdempotencyKey }
+        $warnings = New-Object 'System.Collections.Generic.List[object]'
+        if (-not $parsed.ok -and $names.Count -gt 1) {
+            $warnings.Add('At least one request failed. QuickBooks does not roll back a message set: requests that succeeded before the failure stay applied. Check each response.')
+        }
+        if ($warnings.Count) { $result.warnings = $warnings }
+
+        if ($changesData) { Set-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey $requestSha 'complete' (ConvertTo-QbdJson $result) }
+        $payload = if ($savePayload) { Save-QbdAuditPayload $Config $CompanyKey $callId $envelope $responseXml } else { $null }
         Write-QbdAudit $Config ([ordered]@{
                 callId = $callId; tool = $Tool; company = $CompanyKey; kind = $kind; requests = $names; requestSha256 = $requestSha
-                idempotencyKey = $IdempotencyKey; ok = $false; sent = $sent; error = $errorObject; payload = $payload
+                idempotencyKey = $IdempotencyKey; ok = $parsed.ok; sent = $true; payload = $payload
+                statuses = @($parsed.responses | ForEach-Object { '' + $_.type + ':' + $_.statusCode })
                 durationMs = [int]$timer.ElapsedMilliseconds
             })
-        [void](Close-QbdSession -Config $Config)
-        if ($changesData -and -not $nothingApplied) {
-            $unknown = New-QbdError 'outcome_unknown' ("The request was sent but QuickBooks did not return a result: " + $errorObject.message) 'QuickBooks may or may not have applied it. Query QuickBooks before retrying. The idempotencyKey stays locked until an administrator clears it.'
-            throw $unknown
+
+        if (-not $KeepSession) {
+            $closed = Close-QbdSession -Config $Config
+            foreach ($message in $closed.errors) { $warnings.Add("Session cleanup: $message") }
+            if ($closed.quickBooksExited -eq $false) {
+                $warnings.Add('QuickBooks was still running after the session closed. It was left alone; a dialog may be open in its window.')
+            }
         }
-        throw $failure
+        if ($warnings.Count) { $result.warnings = $warnings }
+        $result.durationMs = [int]$timer.ElapsedMilliseconds
+        return $result
     }
-
-    try { $parsed = ConvertFrom-QbdResponse -Xml $responseXml -IncludeRawReport $IncludeRawReport }
-    catch {
-        # QuickBooks answered but the answer could not be read. Keep the raw text; for a
-        # write the idempotency record stays pending so a retry cannot double-apply.
-        $unreadable = $_
-        $payload = Save-QbdAuditPayload $Config $CompanyKey $callId $envelope $responseXml
-        Write-QbdAudit $Config ([ordered]@{
-                callId = $callId; tool = $Tool; company = $CompanyKey; kind = $kind; requests = $names; requestSha256 = $requestSha
-                idempotencyKey = $IdempotencyKey; ok = $false; sent = $true; error = (ConvertTo-QbdErrorObject $unreadable); payload = $payload
-                durationMs = [int]$timer.ElapsedMilliseconds
-            })
-        [void](Close-QbdSession -Config $Config)
-        throw $unreadable
-    }
-    $result = [ordered]@{
-        ok = $parsed.ok; company = $CompanyKey; kind = $kind; callId = $callId
-        qbxmlVersion = $session.Version; responses = $parsed.responses
-    }
-    if ($changesData) { $result.idempotencyKey = $IdempotencyKey }
-    $warnings = New-Object 'System.Collections.Generic.List[object]'
-    if (-not $parsed.ok -and $names.Count -gt 1) {
-        $warnings.Add('At least one request failed. QuickBooks does not roll back a message set: requests that succeeded before the failure stay applied. Check each response.')
-    }
-
-    if ($changesData) { Set-QbdIdempotencyRecord $Config $CompanyKey $IdempotencyKey $requestSha 'complete' (ConvertTo-QbdJson $result) }
-    $payload = if ($savePayload) { Save-QbdAuditPayload $Config $CompanyKey $callId $envelope $responseXml } else { $null }
-    Write-QbdAudit $Config ([ordered]@{
-            callId = $callId; tool = $Tool; company = $CompanyKey; kind = $kind; requests = $names; requestSha256 = $requestSha
-            idempotencyKey = $IdempotencyKey; ok = $parsed.ok; sent = $true; payload = $payload
-            statuses = @($parsed.responses | ForEach-Object { '' + $_.type + ':' + $_.statusCode })
-            durationMs = [int]$timer.ElapsedMilliseconds
-        })
-
-    if (-not $KeepSession) {
-        $closed = Close-QbdSession -Config $Config
-        foreach ($message in $closed.errors) { $warnings.Add("Session cleanup: $message") }
-        if ($closed.quickBooksExited -eq $false) {
-            $warnings.Add('QuickBooks was still running after the session closed. It was left alone; a dialog may be open in its window.')
-        }
-    }
-    if ($warnings.Count) { $result.warnings = $warnings }
-    $result.durationMs = [int]$timer.ElapsedMilliseconds
-    return $result
+    finally { Exit-QbdIdempotencyLock $idempotencyLock }
 }
 
 function Get-QbdRequestDocumentFromArguments {
@@ -173,12 +183,12 @@ function Get-QbdRequestDocumentFromArguments {
 }
 
 function Get-QbdToolNames {
-    return @('qbd_list_companies', 'qbd_list_operations', 'qbd_query', 'qbd_write', 'qbd_operation', 'qbd_session')
+    return @('qbd_list_companies', 'qbd_list_operations', 'qbd_query', 'qbd_write', 'qbd_operation', 'qbd_session', 'qbd_authorization')
 }
 
 function Test-QbdToolNeedsQuickBooks {
     param([string]$Name)
-    return ($Name -in @('qbd_query', 'qbd_write', 'qbd_operation', 'qbd_session'))
+    return ($Name -in @('qbd_query', 'qbd_write', 'qbd_operation', 'qbd_session', 'qbd_authorization'))
 }
 
 function Invoke-QbdToolCore {
@@ -192,7 +202,7 @@ function Invoke-QbdToolCore {
                 $list.Add([ordered]@{
                         company = $key; file = [IO.Path]::GetFileName($company.path); access = $company.access
                         allowDelete = $company.allowDelete; fileMode = $company.fileMode
-                        authorized = ($null -ne $enrollment -and $enrollment.status -eq 'Authorized')
+                        authorized = Test-QbdEnrollmentCurrent $Config $company $enrollment
                         authorizedAccess = Get-QbdProp $enrollment 'access'
                         companyName = Get-QbdProp $enrollment 'companyName'
                     })
@@ -222,6 +232,9 @@ function Invoke-QbdToolCore {
             return (Invoke-QbdCompanyRequest -Config $Config -CompanyKey ([string](Get-QbdProp $Arguments 'company')) -Doc $doc -Mode write -Tool $Name `
                     -IdempotencyKey ([string](Get-QbdProp $Arguments 'idempotencyKey' '')) -DryRun ([bool](Get-QbdProp $Arguments 'dryRun' $false)) `
                     -IncludeRawReport ([bool](Get-QbdProp $Arguments 'includeRawReport' $false)) -KeepSession $KeepSession)
+        }
+        'qbd_authorization' {
+            return (Invoke-QbdAuthorizationAction -Config $Config -CompanyKey ([string](Get-QbdProp $Arguments 'company')) -Action ([string](Get-QbdProp $Arguments 'action' 'status')))
         }
         'qbd_session' {
             $action = [string](Get-QbdProp $Arguments 'action' 'status')

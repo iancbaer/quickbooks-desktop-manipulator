@@ -2,7 +2,7 @@
 # unattended access works with QuickBooks closed.
 #
 # QuickBooks only lets its Admin user grant an application access, in a dialog
-# inside QuickBooks. The bridge requests the grant; a person approves it once.
+# inside QuickBooks. A person or separately authorized desktop agent approves it.
 # After that the bridge logs in by itself. The bridge never sees or stores a
 # QuickBooks password.
 
@@ -21,15 +21,27 @@ function Invoke-QbdColdProof {
     # Opens the company by its exact path with unattended login and reads the company
     # record. With QuickBooks closed this is the real test of persistent access.
     param($Config, $Company)
-    $wasRunning = ((Get-QbdQuickBooksProcesses).Count -gt 0)
+    if ((Get-QbdQuickBooksProcesses).Count -gt 0) {
+        throw (New-QbdError 'quickbooks_still_open' 'Close QuickBooks normally before verifying unattended access.' 'An open-company query does not prove persistent access. Close QuickBooks, then run qbd verify or qbd_authorization with action verify.')
+    }
     $name = $null
     $session = Open-QbdSession -Config $Config -Company $Company
-    try { $name = Invoke-QbdCompanyProbe $session }
+    try {
+        # ColdStart is measured under the session lock. Another bridge process may
+        # have opened QuickBooks while this caller was waiting for that lock.
+        if (-not $session.ColdStart) { throw (New-QbdError 'quickbooks_still_open' 'QuickBooks was opened before the verification session started. Close it and verify again.') }
+        Assert-QbdCompanyPath -Session $session -Company $Company
+        $name = Invoke-QbdCompanyProbe $session
+    }
     finally { $closed = Close-QbdSession -Config $Config }
+    if (@($closed.errors).Count -gt 0 -or $closed.quickBooksExited -ne $true) {
+        $details = if (@($closed.errors).Count -gt 0) { @($closed.errors) -join '; ' } else { 'none reported' }
+        throw (New-QbdError 'verification_cleanup_failed' ("The unattended query succeeded, but clean shutdown was not proven. QuickBooks exited: $($closed.quickBooksExited). Cleanup errors: $details") 'Inspect QuickBooks for a dialog, close it normally, then verify again. This attempt is not recorded as Authorized.')
+    }
     return [ordered]@{
         companyName      = $name
         qbxmlVersion     = $session.Version
-        startedClosed    = (-not $wasRunning)
+        startedClosed    = $true
         cleanupErrors    = $closed.errors
         quickBooksExited = $closed.quickBooksExited
     }
@@ -37,18 +49,20 @@ function Invoke-QbdColdProof {
 
 function Save-QbdEnrollmentRecord {
     param($Config, $Company, $Proof, [string]$Status, [string]$AuthorizedAt)
+    if ($Status -eq 'Authorized' -and -not $Proof.startedClosed) { throw (New-QbdError 'cold_proof_required' 'Authorized status requires a successful proof started with QuickBooks closed.') }
     $record = [ordered]@{
         status          = $Status
         company         = $Company.key
         path            = $Company.path
         applicationName = $Config.applicationName
+        appId           = $Config.appId
         access          = $Company.access
         personalData    = $Company.personalData
         fileMode        = $Company.fileMode
         companyName     = $Proof.companyName
         qbxmlVersion    = $Proof.qbxmlVersion
         authorizedAt    = $AuthorizedAt
-        coldProofAt     = (Get-Date).ToUniversalTime().ToString('o')
+        coldProofAt     = if ($Proof.startedClosed) { (Get-Date).ToUniversalTime().ToString('o') } else { $null }
         coldProofFromClosed = $Proof.startedClosed
         windowsUser     = "$env:USERDOMAIN\$env:USERNAME"
         computer        = $env:COMPUTERNAME
@@ -57,12 +71,109 @@ function Save-QbdEnrollmentRecord {
     return $record
 }
 
+function Assert-QbdCompanyPath {
+    param($Session, $Company)
+    $openPath = [string]$Session.Processor.GetCurrentCompanyFileName($Session.Ticket)
+    if ($openPath.Trim() -ine ([string]$Company.path).Trim()) {
+        throw (New-QbdError 'wrong_company_open' 'The QuickBooks session does not match the configured company path.' 'Open the exact path returned by qbd_authorization action status, then request authorization again.')
+    }
+}
+
+function Test-QbdEnrollmentCurrent {
+    param($Config, $Company, $Enrollment)
+    if ($null -eq $Enrollment -or (Get-QbdProp $Enrollment 'status') -ne 'Authorized' -or -not (Get-QbdProp $Enrollment 'coldProofFromClosed' $false)) { return $false }
+    foreach ($field in 'path', 'access', 'personalData', 'fileMode') {
+        if ([string](Get-QbdProp $Enrollment $field) -ine [string]$Company[$field]) { return $false }
+    }
+    return ([string](Get-QbdProp $Enrollment 'applicationName') -ceq [string]$Config.applicationName -and
+        [string](Get-QbdProp $Enrollment 'appId' '') -ceq [string]$Config.appId -and
+        [string](Get-QbdProp $Enrollment 'windowsUser') -ieq "$env:USERDOMAIN\$env:USERNAME" -and
+        [string](Get-QbdProp $Enrollment 'computer') -ieq [string]$env:COMPUTERNAME)
+}
+
+function Get-QbdAuthorizationStatus {
+    # Local metadata only: no SDK connection or consent dialog.
+    param($Config, [string]$CompanyKey)
+    $company = Get-QbdCompany $Config $CompanyKey
+    $enrollment = Get-QbdEnrollment $Config $CompanyKey
+    $authorized = Test-QbdEnrollmentCurrent $Config $company $enrollment
+    return [ordered]@{
+        ok = $true; company = $CompanyKey; authorized = $authorized
+        status = if ($authorized) { 'Authorized' } elseif ($enrollment) { 'VerificationRequired' } else { 'NotAuthorized' }
+        identity = [ordered]@{ applicationName = $Config.applicationName; appId = $Config.appId; path = $company.path; access = $company.access; personalData = $company.personalData; fileMode = $company.fileMode }
+        enrollment = $enrollment
+        nextAction = if ($authorized) { 'Ready. Re-run verify with QuickBooks closed whenever fresh proof is needed.' } else { 'If already approved, close QuickBooks normally and call verify. Otherwise open the exact configured path as QuickBooks Admin, then call request. Approve the Application Certificate for this application with always/unattended access, close QuickBooks normally, then call verify.' }
+        approvalInstructions = 'Choose Yes, always; allow access even if QuickBooks is not running, select the intended QuickBooks user, then Continue and Done. Grant personal-data access only if configured and authorized. The bridge does not enter passwords or click permission dialogs.'
+    }
+}
+
+function Invoke-QbdAuthorizationRequest {
+    # No console prompts. The SDK waits for QuickBooks' normal certificate dialog;
+    # callers use the supervised tool so this wait is bounded by the request timeout.
+    param($Config, [string]$CompanyKey)
+    $company = Get-QbdCompany $Config $CompanyKey
+    if ((Get-QbdQuickBooksProcesses).Count -eq 0) { throw (New-QbdError 'quickbooks_not_running' 'Open the configured company as QuickBooks Admin before requesting authorization.' 'Use qbd_authorization action status for the exact path and approval instructions.') }
+    # An explicit path asks the SDK to reject a different open company before
+    # requesting access. Do not attach to whichever company happens to be open.
+    # The ordinary-operation closed-only preference cannot apply to the initial
+    # grant, which explicitly requires Admin to have the company open.
+    $authorizationConfig = [ordered]@{}
+    foreach ($entry in (Get-QbdMapEntries $Config)) { $authorizationConfig[$entry.Key] = $entry.Value }
+    $authorizationConfig.refuseIfQuickBooksRunning = $false
+    $session = Open-QbdSession -Config $authorizationConfig -Company $company
+    try {
+        Assert-QbdCompanyPath -Session $session -Company $company
+        $name = Invoke-QbdCompanyProbe $session
+        $proof = [ordered]@{ companyName = $name; qbxmlVersion = $session.Version; startedClosed = $false }
+        $record = Save-QbdEnrollmentRecord -Config $Config -Company $company -Proof $proof -Status 'PendingVerification' -AuthorizedAt ((Get-Date).ToUniversalTime().ToString('o'))
+    }
+    finally { [void](Close-QbdSession -Config $Config -SkipExitWait) }
+    $record.ok = $true
+    $record.authorized = $false
+    $record.nextAction = 'Close QuickBooks normally, then call qbd_authorization with action verify (or qbd verify). Approval in an open company is not proof of unattended access.'
+    return $record
+}
+
+function Invoke-QbdAuthorizationAction {
+    param($Config, [string]$CompanyKey, [string]$Action = 'status')
+    switch ($Action) {
+        'status' { return (Get-QbdAuthorizationStatus -Config $Config -CompanyKey $CompanyKey) }
+        'request' { return (Invoke-QbdAuthorizationRequest -Config $Config -CompanyKey $CompanyKey) }
+        'verify' {
+            $record = Invoke-QbdVerification -Config $Config -CompanyKey $CompanyKey
+            $record.ok = $true
+            $record.authorized = $true
+            return $record
+        }
+        default { throw (New-QbdError 'invalid_request' 'Authorization action must be status, request or verify.') }
+    }
+}
+
 function Invoke-QbdVerification {
     # "qbd verify": repeat the cold proof for a company that is already approved.
     param($Config, [string]$CompanyKey)
     $company = Get-QbdCompany $Config $CompanyKey
-    $proof = Invoke-QbdColdProof -Config $Config -Company $company
     $previous = Get-QbdEnrollment $Config $CompanyKey
+    # Write before any blocking SDK call. If the worker is terminated on timeout,
+    # an older success must not remain advertised as a fresh/current proof.
+    $record = [ordered]@{ company = $CompanyKey; path = $company.path; applicationName = $Config.applicationName }
+    if ($previous) {
+        foreach ($entry in (Get-QbdMapEntries $previous)) { $record[$entry.Key] = $entry.Value }
+    }
+    $record.status = 'VerificationPending'
+    $record.verificationStartedAt = (Get-Date).ToUniversalTime().ToString('o')
+    Set-QbdEnrollment $Config $CompanyKey $record
+    try { $proof = Invoke-QbdColdProof -Config $Config -Company $company }
+    catch {
+        $failure = $_
+        # Retain earlier proof as historical evidence, but never let a failed
+        # fresh verification continue advertising that enrollment as current.
+        $record.status = 'VerificationFailed'
+        $record.verificationFailedAt = (Get-Date).ToUniversalTime().ToString('o')
+        $record.verificationError = ConvertTo-QbdErrorObject $failure
+        Set-QbdEnrollment $Config $CompanyKey $record
+        throw $failure
+    }
     $authorizedAt = [string](Get-QbdProp $previous 'authorizedAt' '')
     return (Save-QbdEnrollmentRecord -Config $Config -Company $company -Proof $proof -Status 'Authorized' -AuthorizedAt $authorizedAt)
 }
@@ -93,17 +204,8 @@ function Invoke-QbdAuthorization {
     Write-Host 'Look for the window in the taskbar if it does not come to the front.'
     Write-Host ''
 
-    $session = Open-QbdSession -Config $Config -Company $company -UseOpenCompany
-    try {
-        $openPath = [string]$session.Processor.GetCurrentCompanyFileName($session.Ticket)
-        if ($openPath.Trim() -ine ([string]$company.path).Trim()) {
-            throw (New-QbdError 'wrong_company_open' "QuickBooks has a different file open than the one configured.`n  open:       $openPath`n  configured: $($company.path)" 'Open the configured path exactly (same server name, same folders), or correct the path in the config, then run authorize again.')
-        }
-        $name = Invoke-QbdCompanyProbe $session
-        Write-Host "Approved for company: $name"
-    }
-    finally { [void](Close-QbdSession -Config $Config -SkipExitWait) }
-    $authorizedAt = (Get-Date).ToUniversalTime().ToString('o')
+    $requested = Invoke-QbdAuthorizationRequest -Config $Config -CompanyKey $CompanyKey
+    Write-Host "Approved for company: $($requested.companyName)"
 
     Write-Host ''
     Write-Host 'Step 3 of 3. Close QuickBooks now (File > Exit). The bridge will then prove it can'
@@ -116,10 +218,8 @@ function Invoke-QbdAuthorization {
         if ($waited -ge 1800) { throw (New-QbdError 'quickbooks_still_open' 'QuickBooks was not closed within 30 minutes. The approval is saved in QuickBooks; run "qbd verify" after closing it.') }
     }
     Write-Host 'QuickBooks is closed. Opening the company unattended...'
-    $proof = Invoke-QbdColdProof -Config $Config -Company $company
-    $record = Save-QbdEnrollmentRecord -Config $Config -Company $company -Proof $proof -Status 'Authorized' -AuthorizedAt $authorizedAt
-    Write-Host "Unattended access works for '$($proof.companyName)'."
-    if ($proof.quickBooksExited -eq $false) { Write-Host 'Note: QuickBooks did not exit by itself afterwards. Check its window for a dialog.' }
+    $record = Invoke-QbdVerification -Config $Config -CompanyKey $CompanyKey
+    Write-Host "Unattended access works for '$($record.companyName)' and QuickBooks exited cleanly."
     return $record
 }
 
@@ -153,7 +253,7 @@ function Get-QbdDoctorReport {
             $enrollment = Get-QbdEnrollment $config $key
             $exists = Test-Path -LiteralPath $company.path -PathType Leaf
             if (-not $exists) { $problems.Add("Company '$key': file not found at $($company.path)") }
-            $status = [ordered]@{ company = $key; fileFound = $exists; access = $company.access; authorized = ($null -ne $enrollment -and $enrollment.status -eq 'Authorized') }
+            $status = [ordered]@{ company = $key; fileFound = $exists; access = $company.access; authorized = (Test-QbdEnrollmentCurrent $config $company $enrollment) }
             if ($enrollment) {
                 if ($enrollment.access -ne $company.access) { $problems.Add("Company '$key': approved as $($enrollment.access) but configured as $($company.access). Run authorize again.") }
                 if ($enrollment.path -ne $company.path) { $problems.Add("Company '$key': path changed since approval. Run authorize again.") }

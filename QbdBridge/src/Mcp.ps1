@@ -20,6 +20,15 @@ function Get-QbdToolDefinitions {
             inputSchema = @{ type = 'object'; properties = @{} }
         }
         [ordered]@{
+            name = 'qbd_authorization'
+            description = 'Coordinate one company approval. status returns the exact configured identity and instructions without connecting to QuickBooks. request triggers the normal Application Certificate after the company is opened as Admin; approve it in QuickBooks under the user''s authorization. verify requires QuickBooks fully closed and proves unattended access. Never marks an open-company approval as verified.'
+            inputSchema = @{
+                type = 'object'
+                properties = @{ company = $company; action = @{ type = 'string'; enum = @('status', 'request', 'verify'); description = 'Default status. request waits for the QuickBooks certificate dialog and returns PendingVerification. Close QuickBooks normally before verify.' } }
+                required = @('company')
+            }
+        }
+        [ordered]@{
             name = 'qbd_list_operations'
             description = 'List the named operations for qbd_operation with their fields. Use these for common reads and writes; field order is handled for you.'
             inputSchema = @{ type = 'object'; properties = @{} }

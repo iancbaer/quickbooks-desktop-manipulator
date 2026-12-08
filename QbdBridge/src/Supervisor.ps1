@@ -1,7 +1,7 @@
 # Worker process and its supervisor.
 #
 # A QuickBooks SDK call cannot be cancelled from the calling thread, and a dialog
-# in the QuickBooks window can block one forever. So the long-running servers do
+# in the QuickBooks window can block one forever. So the CLI and servers do
 # not call QuickBooks themselves. They hand each call to a worker process and
 # wait with a timeout. When a call times out, the supervisor ends the WORKER
 # (never QuickBooks) and starts a fresh one for the next call.
@@ -38,7 +38,8 @@ function Start-QbdWorkerLoop {
                 $id = [string](Get-QbdProp $message 'id' '-')
                 $output = @(Invoke-QbdTool -Config $Config -Name ([string](Get-QbdProp $message 'tool')) -Arguments (Get-QbdProp $message 'arguments') -KeepSession $keep)
                 $json = [string]$output[-1]
-                $writer.WriteLine("$id ok $json")
+                $status = if ([bool](Get-QbdProp (ConvertFrom-QbdJson $json) 'ok' $false)) { 'ok' } else { 'err' }
+                $writer.WriteLine("$id $status $json")
             }
             catch {
                 $writer.WriteLine("$id err " + (ConvertTo-QbdJson ([ordered]@{ ok = $false; error = (ConvertTo-QbdErrorObject $_) })))
@@ -51,16 +52,19 @@ function Start-QbdWorkerLoop {
 function Stop-QbdWorker {
     # Ends the worker process. -Graceful closes its input first so it can end its
     # QuickBooks session cleanly.
-    param([switch]$Graceful)
+    param([switch]$Graceful, [ValidateRange(0, 120)][int]$GracefulTimeoutSeconds = 120)
     $worker = $script:QbdWorker
     $script:QbdWorker = $null
     if ($null -eq $worker) { return }
     try {
         if ($Graceful -and -not $worker.Process.HasExited) {
             $worker.Input.Close()
-            [void]$worker.Process.WaitForExit(120000)
+            [void]$worker.Process.WaitForExit($GracefulTimeoutSeconds * 1000)
         }
-        if (-not $worker.Process.HasExited) { $worker.Process.Kill() }
+        if (-not $worker.Process.HasExited) {
+            $worker.Process.Kill()
+            [void]$worker.Process.WaitForExit(5000)
+        }
     }
     catch { }
     finally { $worker.Process.Dispose() }
@@ -122,15 +126,19 @@ function Invoke-QbdWorkerCall {
 }
 
 function Invoke-QbdFrontEndTool {
-    # Used by the servers. Tools that need QuickBooks go to the worker; the rest run here.
+    # Used by the CLI and servers. Tools that need QuickBooks go to the worker; the rest run here.
     param($Config, [string]$ScriptPath, [string]$Tool, $Arguments)
     if ((Get-QbdToolNames) -notcontains $Tool) {
         $error_ = [ordered]@{ code = 'unknown_tool'; message = "Unknown tool '$Tool'."; hint = 'Tools: ' + ((Get-QbdToolNames) -join ', ') }
         return @{ Ok = $false; Json = (ConvertTo-QbdJson ([ordered]@{ ok = $false; error = $error_ })) }
     }
-    if (Test-QbdToolNeedsQuickBooks $Tool) {
+    $authorizationStatus = $Tool -eq 'qbd_authorization' -and ([string](Get-QbdProp $Arguments 'action' 'status') -eq 'status')
+    if ((Test-QbdToolNeedsQuickBooks $Tool) -and -not $authorizationStatus) {
         return (Invoke-QbdWorkerCall -Config $Config -ScriptPath $ScriptPath -Tool $Tool -Arguments $Arguments)
     }
-    try { return @{ Ok = $true; Json = (Invoke-QbdTool -Config $Config -Name $Tool -Arguments $Arguments) } }
+    try {
+        $json = Invoke-QbdTool -Config $Config -Name $Tool -Arguments $Arguments
+        return @{ Ok = [bool](Get-QbdProp (ConvertFrom-QbdJson $json) 'ok' $false); Json = $json }
+    }
     catch { return @{ Ok = $false; Json = (ConvertTo-QbdJson ([ordered]@{ ok = $false; error = (ConvertTo-QbdErrorObject $_) })) } }
 }
