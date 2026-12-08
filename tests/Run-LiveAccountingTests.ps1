@@ -173,7 +173,12 @@ function Get-Money {
     Assert-Accounting ([decimal]::TryParse($text, [Globalization.NumberStyles]::Currency, [Globalization.CultureInfo]::GetCultureInfo('en-US'), [ref]$amount)) "Invalid monetary value '$text'."
     return $amount
 }
-function Assert-Money { param($Actual, [decimal]$Expected, [string]$Label) Assert-Accounting ((Get-Money $Actual) -eq $Expected) "$Label does not equal $Expected." }
+function Assert-Money {
+    param($Actual, [decimal]$Expected, [string]$Label, [switch]$Magnitude)
+    $amount = Get-Money $Actual
+    if ($Magnitude) { $amount = [Math]::Abs($amount) }
+    Assert-Accounting ($amount -eq $Expected) "$Label does not equal $Expected."
+}
 function Assert-Ref { param($Reference, [string]$ListId, [string]$Label) Assert-Accounting ([string]$Reference.ListID -ceq $ListId) "$Label points at the wrong record." }
 function New-Ref { param([string]$ListId) return [ordered]@{ ListID = $ListId } }
 function New-WriteArguments {
@@ -459,7 +464,7 @@ try {
         $rows = @($balanceRecords | Where-Object { $_.ListID -ceq $accounts[$kind] })
         Assert-Accounting ($rows.Count -eq 1 -and $rows[0].Name -ceq $state.names[$kind] -and $rows[0].AccountType -ceq $accountTypes[$kind]) "Account readback identity failed for $kind."
         $actual = Get-Money $rows[0].Balance
-        if ($kind -in @('income', 'expense', 'equity')) { Assert-Accounting ([decimal]::Abs($actual) -eq $expectedMagnitudes[$kind]) "$kind balance magnitude is wrong; report will also verify debit/credit direction." }
+        if ($kind -in @('income', 'expense', 'equity')) { Assert-Money $actual $expectedMagnitudes[$kind] ($kind + ' balance magnitude') -Magnitude }
         else { Assert-Money $actual $expectedMagnitudes[$kind] ($kind + ' balance') }
         $state.balanceChecks[$kind] = [ordered]@{ accountListID = $accounts[$kind]; accountBalance = $actual; expectedMagnitude = $expectedMagnitudes[$kind] }
     }

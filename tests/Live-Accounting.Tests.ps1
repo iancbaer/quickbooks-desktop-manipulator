@@ -79,7 +79,7 @@ exit 0
     $tokens = $null; $parseErrors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$tokens, [ref]$parseErrors)
     if ($parseErrors.Count -gt 0) { throw 'The accounting runner does not parse.' }
-    $needed = @('Assert-Accounting', 'Assert-QuickBooksClosed', 'Get-PrivateDirectory', 'Write-AccountingJson', 'Save-AccountingState', 'Assert-ConfigUnchanged', 'Get-RunFile', 'Get-EffectiveResult', 'Get-OneRecord', 'Invoke-AccountingCli', 'Save-OriginalBackup')
+    $needed = @('Assert-Accounting', 'Assert-QuickBooksClosed', 'Get-PrivateDirectory', 'Write-AccountingJson', 'Save-AccountingState', 'Assert-ConfigUnchanged', 'Get-RunFile', 'Get-EffectiveResult', 'Get-OneRecord', 'Get-Money', 'Assert-Money', 'Invoke-AccountingCli', 'Save-OriginalBackup')
     foreach ($name in $needed) {
         $definitions = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name })
         if ($definitions.Count -ne 1) { throw "Expected one top-level definition of $name." }
@@ -137,6 +137,17 @@ Export-ModuleMember -Function Get-QbdConfig
         Assert-Equal 'Fixture Company' (Get-OneRecord $single 'CompanyRet' 'company').CompanyName
         Assert-Equal 'Fixture Company' (Get-OneRecord $single 'CompanyRet').CompanyName
         Assert-Failure 'Expected one successful' { Get-OneRecord $single 'CompanyRet' 'missing' }
+        Assert-NoCli
+    }
+
+    Test-Case 'money checks preserve bank signs and accept credit magnitudes in PowerShell 5.1' {
+        Assert-Money '1,075.00' 1075 'Bank'
+        Assert-Failure 'Bank does not equal' { Assert-Money '-1,075.00' 1075 'Bank' }
+        Assert-Money '-125.00' 125 'Income' -Magnitude
+        Assert-Money '125.00' 125 'Income' -Magnitude
+        Assert-Failure 'Income does not equal' { Assert-Money '-124.99' 125 'Income' -Magnitude }
+        Assert-Equal $true ((Get-Money '$1,234.50') -eq [decimal]1234.50)
+        Assert-Equal $true ((Get-Money '(1,234.50)') -eq [decimal]-1234.50)
         Assert-NoCli
     }
 
