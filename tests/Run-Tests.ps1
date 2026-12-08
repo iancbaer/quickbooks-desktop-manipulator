@@ -4,8 +4,8 @@ Offline tests for QBD Bridge. They never start or contact QuickBooks.
 
 .DESCRIPTION
 Covers request building, policy, idempotency, response parsing and the MCP and
-HTTP message handling, then runs the write-safety, authorization and CLI
-subprocess regression suites in separate processes. Base cases use nonexistent
+HTTP message handling, then runs the write-safety, authorization, CLI and live
+accounting runner regression suites in separate processes. Base cases use nonexistent
 company/interop paths; regression suites replace SDK/session code with stubs.
 No QuickBooks installation is needed. Uses Windows PowerShell 5.1.
 
@@ -319,7 +319,7 @@ Write-Host "Base tests: $script:passed passed, $script:failed failed"
 $suitePassed = 0
 $suiteFailed = 0
 $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-foreach ($suite in 'Write-Safety.Tests.ps1', 'Authorization.Tests.ps1', 'Cli-Timeout.Tests.ps1') {
+foreach ($suite in 'Write-Safety.Tests.ps1', 'Authorization.Tests.ps1', 'Cli-Timeout.Tests.ps1', 'Live-Accounting.Tests.ps1') {
     Write-Host ''
     Write-Host $suite
     try {
