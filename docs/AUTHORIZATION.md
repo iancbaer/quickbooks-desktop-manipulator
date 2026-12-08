@@ -1,6 +1,6 @@
 # Approval and unattended operation
 
-The certificate/request stage was exercised on QuickBooks Enterprise 24 with a dedicated test company on December 8, 2026. See the README for current live-test coverage. The flow also retains the closed-company proof used by a proven read-only extractor.
+The certificate/request stage and closed-company authorization proof both passed on QuickBooks Enterprise 24 (QBXML 18.0) with a dedicated test company on December 8, 2026. The proof confirmed the company identity, error-free session cleanup, and normal QuickBooks exit. The subsequent 11-step live smoke test also passed; see the README for its limited customer read/write coverage.
 
 ## What QuickBooks requires
 
@@ -39,6 +39,8 @@ In the Enterprise 24 approval flow observed during testing, the acknowledgment f
 
 The exact labels vary by version. Inspect the current dialog and confirm the application and requested rights before accepting it. The separate read-only [dialog inspector](../tools/Inspect-QbdAuthorizationDialog.ps1) accepts the QuickBooks process ID and exact observed dialog title, searches that process's top-level and descendant windows, and reports control names and enabled state. An optional `-RootWindowHandle` restricts it to one observed QuickBooks window. It does not click, type, enable controls, or grant access, and is not required for ordinary desktop interaction.
 
+For a QuickBooks process with no visible window, run the read-only [native window inventory](../tools/Get-QbdProcessWindows.ps1) in Windows PowerShell 5.1 with `-ProcessId` set to its observed process ID. Its bounded enumeration reports top-level and child handles, classes, window/form captions, visibility, enabled state, and parent/owner handles, including hidden windows. It rejects non-QuickBooks processes, omits edit values and child-control text, and makes no application changes. Keep its output private because captions may identify a company.
+
 Repeat the proof at any time:
 
 ```powershell
@@ -46,7 +48,7 @@ Repeat the proof at any time:
 ```
 
 Verification refuses to run while QuickBooks is open. A successful query against an already-open company is never recorded as unattended authorization.
-Verification also requires session cleanup without errors and QuickBooks to exit normally. It marks the enrollment `VerificationPending` before the SDK call, so a worker timeout cannot leave an earlier success advertised as current. A failed fresh verification marks it `VerificationFailed`, retaining the earlier proof and new failure for diagnosis without continuing to advertise `authorized: true`.
+Verification also requires session cleanup without errors and QuickBooks to exit normally. It marks the enrollment `VerificationPending` before the SDK call, so a worker timeout cannot leave an earlier success advertised as current. A failed fresh verification marks it `VerificationFailed`, retaining the earlier proof and new failure for diagnosis without continuing to advertise `authorized: true`. If the worker times out or exits before replying, the supervisor records that failure for the matching attempt. Attempt identifiers and an enrollment lock prevent a late result from replacing a newer verification or completed proof.
 
 ## Agent-driven approval
 
@@ -82,6 +84,7 @@ The bridge acts with the permissions of the user chosen in the certificate windo
 - **"Different file open".** Open the file through the same path as the config, character for character.
 - **Unattended proof fails after approval succeeded.** In QuickBooks, as Admin: Edit > Preferences > Integrated Applications > Company Preferences, select the application, Properties, and confirm "Allow this application to login automatically" is ticked with a user selected. Turning it off, saving both dialogs, then turning it on and saving both again has fixed a stale grant before.
 - **`0x80040440`: complex password required.** The application grant can succeed while closed-company verification fails because the company file's Admin password does not satisfy QuickBooks' sensitive-data protection requirements. This occurred during Enterprise 24 test-company setup even with `personalData: "NotNeeded"`. Open the exact company interactively as Admin and have its authorized user complete QuickBooks' normal **Sensitive Data Protection Setup** with a complex password. Keep that password outside the bridge, commands, configuration, and logs. Close QuickBooks normally and run `qbd verify` again. Do not broaden personal-data access or remove the protection to make verification pass.
+- **Verification times out without a visible dialog.** Inspect the returned error and enrollment status before another attempt. QuickBooks can remain as a hidden process while its SDK call waits. The native window inventory above can identify that process's windows without changing them. Recover QuickBooks through its normal UI, wait for it to exit, then verify again; do not launch overlapping SDK attempts or assume a timeout revoked an already-saved grant. The bridge leaves QuickBooks untouched.
 - **Changed `access` from read to readwrite.** Run `authorize` again. If QuickBooks does not offer the new rights, remove the application in Integrated Applications first.
 - **The company blocks all integrated applications.** Untick "Don't allow any applications to access this company file" in the same preferences page.
 

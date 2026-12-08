@@ -137,10 +137,13 @@ Failures return `{ "ok": false, "error": { "code", "message", "hint" } }`.
 | `quickbooks_not_running` | Authorization request needs the configured company open as Admin. | Open the exact path from authorization status, then request again. |
 | `quickbooks_still_open` | Verification did not start with QuickBooks closed. | Close it normally, then verify again. |
 | `verification_cleanup_failed` | The query succeeded but session cleanup or normal QuickBooks exit did not. | Inspect the reported cleanup errors and QuickBooks window, close normally, and verify again. |
+| `verification_superseded` | A newer authorization attempt replaced this verification before its result was saved. | Read authorization status and let the newer attempt finish before continuing. |
 | `wrong_company_open` | The SDK session path differs from the configured file. | Stop and open the exact configured path. No authorization proof is recorded. |
 | `quickbooks_sdk_error` | QuickBooks refused the connection or the XML; `hresult` and `hint` say why. | `0x80040400` is a QBXML parse error: fix element names or order. Approval errors need `qbd authorize`. |
 
 For SDK error `0x80040440`, the grant may already exist, but the company needs normal QuickBooks complex-password setup before unattended access works. Have the authorized user complete **Sensitive Data Protection Setup** in QuickBooks, without passing the password to the bridge or logs, then close QuickBooks and verify again. Keep `personalData: "NotNeeded"` unless broader access is independently needed and authorized.
+
+An interrupted verification records `VerificationFailed` with its timeout or worker-exit error when its attempt is still current. A late response cannot overwrite a newer attempt. A timeout can leave QuickBooks running without a visible window; inspect it before retrying, using the read-only [native window inventory](../tools/Get-QbdProcessWindows.ps1) if needed. Never infer authorization or start overlapping SDK attempts from a timeout.
 
 ## HTTP
 

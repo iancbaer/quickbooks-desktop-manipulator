@@ -22,15 +22,16 @@ This is an independent project. It is not affiliated with, endorsed by or suppor
 
 ## Status
 
-Version 0.1.0. The offline suite has 62 passing checks covering request building, policy, idempotency, response parsing, authorization, and front-end handling.
+Version 0.1.0. The offline suite has 67 passing checks covering request building, policy, idempotency, response parsing, authorization, and front-end handling.
 
-On December 8, 2026, the bridge completed the normal read/write application approval and a live company-record read in a dedicated **Test Company** on QuickBooks Enterprise 24 (QBXML 18.0). The subsequent closed-QuickBooks proof returned SDK error `0x80040440`: the new company requires a complex Admin password. QuickBooks displayed its normal Sensitive Data Protection Setup on interactive reopening. The bridge retained `VerificationFailed` and did not claim unattended authorization.
+On December 8, 2026, the bridge completed the normal read/write application approval, a live company-record read, and a successful closed-QuickBooks authorization proof in a dedicated **Test Company** on QuickBooks Enterprise 24 (QBXML 18.0). The proof opened the exact configured file unattended, read its company record, and confirmed clean session shutdown and normal QuickBooks exit before recording `authorized: true`. The company's required complex Admin password setup was completed in QuickBooks; the bridge did not receive or store that password.
 
-**Unattended access and live writes have not yet passed validation.** Complete the company's required password setup, close QuickBooks, and run `qbd verify` before the opt-in live smoke test below. Specifically unverified:
+**The 11-step live smoke test passed.** It verified a fresh closed-company proof, an unsent write dry run, the company identity, customer add/query/update/readback, successful add/update replays, and a real duplicate-name failure whose replay preserved both the QuickBooks error and nonzero CLI exit. A closed-company backup was taken before writing. One synthetic customer remains as test evidence; no accounting transaction was posted.
 
-- successful closed-QuickBooks authorization proof (`qbd verify`);
-- live customer add/update/readback and successful/failed write replay;
-- the field-order tables behind the named operations (see [Named operations](#named-operations));
+Live named-operation coverage is limited to `company.get` and `customer.add`, `customer.query`, and `customer.update`, using `Name`, `Notes`, `ListID`, and `EditSequence`. Still unverified:
+
+- other named operations and fields, including accounting transactions (see [Named operations](#named-operations));
+- concurrent live writes and recovery from an interrupted live write; these are covered with offline stubs;
 - the scheduled task in `install/`.
 
 The session code follows a read-only extractor that is proven on QuickBooks Enterprise 24: same request processor, same unattended-mode preferences, same cleanup order. Write access is new. Prove it on a copy of a company file, or an Intuit sample company, before pointing it at real books.
@@ -134,7 +135,7 @@ The bridge never handles a QuickBooks password, never edits a company file direc
 
 QBXML rejects elements that are out of order. For common requests the bridge holds the order, so the caller can send fields in any order and gets a clear error for an unknown field.
 
-These order tables were written from the QBXML reference and have not been checked against a live QuickBooks. A wrong order makes QuickBooks reject the request with a parse error before it processes anything, so the failure is safe, but expect to correct some tables during first testing. `qbd_query` and `qbd_write` do not depend on the tables.
+These order tables were written from the QBXML reference. Live testing covered the customer operations and fields listed in [Status](#status); other combinations remain unverified. A wrong order makes QuickBooks reject the request with a parse error before processing it. `qbd_query` and `qbd_write` do not depend on the tables.
 
 ## Limits
 
@@ -151,7 +152,7 @@ These order tables were written from the QBXML reference and have not been check
 & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
 ```
 
-This runs the base tests plus separate write-safety, authorization, and CLI subprocess suites. They cover concurrent retries, failed-result replay, interrupted result persistence, approval verification, timeouts, exit codes, and worker cleanup. Base cases use nonexistent company and SDK paths; regression suites replace SDK/session code with stubs. No QuickBooks installation or company data is needed. The same suite runs on Windows in GitHub Actions for pushes and pull requests.
+This runs the base tests plus separate write-safety, authorization, and CLI subprocess suites. They cover concurrent retries, failed-result replay, interrupted result persistence, approval verification, timeouts, exit codes, and worker cleanup. Authorization regressions use the production cleanup report's generic collection to cover Windows PowerShell 5.1 array-binding behavior. They also check that interrupted verification records its failure without overwriting a newer attempt or completed proof. Base cases use nonexistent company and SDK paths; regression suites replace SDK/session code with stubs. No QuickBooks installation or company data is needed. The same suite runs on Windows in GitHub Actions for pushes and pull requests.
 
 For an explicitly selected disposable company, the opt-in live smoke test requires a current unattended `readwrite` grant and QuickBooks closed. Replace these example values with the exact configured company key, file path, and company name:
 
@@ -181,3 +182,4 @@ MIT. See [LICENSE](LICENSE). Free to use, change and share; no warranty.
 | `QbdBridge/src/Authorize.ps1` | Approval wizard, closed-QuickBooks proof, doctor. |
 | `install/` | Scheduled task for the HTTP service. |
 | `config/config.example.json` | Starter config. |
+| `tools/` | Read-only diagnostics for QuickBooks approval dialogs and hidden process windows. |
