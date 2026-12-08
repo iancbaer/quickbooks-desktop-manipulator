@@ -1,11 +1,11 @@
 # Named operations: common QuickBooks reads and writes where the bridge knows the
 # element order, so a caller can send fields in any order.
 #
-# QBXML is order-sensitive. These tables were written from the QBXML reference and
-# have NOT yet been verified against a live QuickBooks. A wrong order makes
-# QuickBooks reject the request with a parse error before anything is processed;
-# it cannot cause a partial or wrong write. Anything not covered here can be sent
-# through qbd_query / qbd_write with the caller controlling the order.
+# QBXML is order-sensitive. These tables were written from the QBXML reference.
+# Live customer and accounting fixtures validate a subset of their fields; see
+# README Status and docs/LIVE_ACCOUNTING_TESTS.md for the tested combinations.
+# Other fields remain unverified. Anything not covered here can be sent through
+# qbd_query / qbd_write with the caller controlling the order.
 
 $script:QbdOrder = @{
     Ref     = 'ListID', 'FullName'

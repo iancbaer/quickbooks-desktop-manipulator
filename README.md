@@ -22,15 +22,17 @@ This is an independent project. It is not affiliated with, endorsed by or suppor
 
 ## Status
 
-Version 0.1.0. The offline suite has 67 passing checks covering request building, policy, idempotency, response parsing, authorization, and front-end handling.
+Version 0.1.0. The offline suite has 77 passing checks covering request building, policy, idempotency, response parsing, authorization, front-end handling, and live-accounting-runner safeguards.
 
 On December 8, 2026, the bridge completed the normal read/write application approval, a live company-record read, and a successful closed-QuickBooks authorization proof in a dedicated **Test Company** on QuickBooks Enterprise 24 (QBXML 18.0). The proof opened the exact configured file unattended, read its company record, and confirmed clean session shutdown and normal QuickBooks exit before recording `authorized: true`. The company's required complex Admin password setup was completed in QuickBooks; the bridge did not receive or store that password.
 
-**The 11-step live smoke test passed.** It verified a fresh closed-company proof, an unsent write dry run, the company identity, customer add/query/update/readback, successful add/update replays, and a real duplicate-name failure whose replay preserved both the QuickBooks error and nonzero CLI exit. A closed-company backup was taken before writing. One synthetic customer remains as test evidence; no accounting transaction was posted.
+**The 11-step customer smoke test passed.** It verified a fresh closed-company proof, an unsent write dry run, the company identity, customer add/query/update/readback, successful add/update replays, and a real duplicate-name failure whose replay preserved both the QuickBooks error and nonzero CLI exit. A closed-company backup was taken before writing. That suite retained one synthetic customer and posted no accounting transactions.
 
-Live named-operation coverage is limited to `company.get` and `customer.add`, `customer.query`, and `customer.update`, using `Name`, `Notes`, `ListID`, and `EditSequence`. Still unverified:
+**The separate 25-step accounting suite also passed.** It created isolated accounts, a customer, vendor, and service item, then posted and queried a journal entry, invoice, customer payment, vendor bill, bill payment by check, check, and deposit. It verified payment applications, successful journal replay, and rejection/replay of an unbalanced journal. All six account balances matched expectations; the independent accrual Trial Balance showed **1,125 debit and 1,125 credit**, with A/R and A/P both zero. The nine setup records and seven successful transactions remain in the disposable company. See [accounting test scope and results](docs/LIVE_ACCOUNTING_TESTS.md).
 
-- other named operations and fields, including accounting transactions (see [Named operations](#named-operations));
+Live coverage includes `company.get`, customer add/query/update, account add/query, vendor add, service-item setup through `qbd_write`, the seven accounting add/query pairs above, and `report.general_summary` with `TrialBalance`. Coverage is limited to the exercised fields and fixture amounts. Still unverified:
+
+- other fields and combinations, transaction modifications, credit memos, inventory, sales tax amounts, multicurrency, voids, and deletes;
 - concurrent live writes and recovery from an interrupted live write; these are covered with offline stubs;
 - the scheduled task in `install/`.
 
@@ -135,7 +137,7 @@ The bridge never handles a QuickBooks password, never edits a company file direc
 
 QBXML rejects elements that are out of order. For common requests the bridge holds the order, so the caller can send fields in any order and gets a clear error for an unknown field.
 
-These order tables were written from the QBXML reference. Live testing covered the customer operations and fields listed in [Status](#status); other combinations remain unverified. A wrong order makes QuickBooks reject the request with a parse error before processing it. `qbd_query` and `qbd_write` do not depend on the tables.
+These order tables were written from the QBXML reference. Live testing covered the customer and accounting fixtures listed in [Status](#status); other field combinations remain unverified. A wrong order makes QuickBooks reject the request with a parse error before processing it. `qbd_query` and `qbd_write` do not depend on the tables.
 
 ## Limits
 
@@ -152,7 +154,7 @@ These order tables were written from the QBXML reference. Live testing covered t
 & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
 ```
 
-This runs the base tests plus separate write-safety, authorization, and CLI subprocess suites. They cover concurrent retries, failed-result replay, interrupted result persistence, approval verification, timeouts, exit codes, and worker cleanup. Authorization regressions use the production cleanup report's generic collection to cover Windows PowerShell 5.1 array-binding behavior. They also check that interrupted verification records its failure without overwriting a newer attempt or completed proof. Base cases use nonexistent company and SDK paths; regression suites replace SDK/session code with stubs. No QuickBooks installation or company data is needed. The same suite runs on Windows in GitHub Actions for pushes and pull requests.
+This runs the base tests plus separate write-safety, authorization, CLI subprocess, and accounting-runner safeguard suites. They cover concurrent retries, failed-result replay, interrupted result persistence, approval verification, timeouts, exit codes, and worker cleanup. Authorization regressions use the production cleanup report's generic collection to cover Windows PowerShell 5.1 array-binding behavior. They also check that interrupted verification records its failure without overwriting a newer attempt or completed proof. Accounting-runner checks cover singleton response extraction, decimal amount comparisons, original-backup validation, and resume/cache guards. Base cases use nonexistent company and SDK paths; regression suites replace SDK/session code with stubs. No QuickBooks installation or company data is needed. The same suite runs on Windows in GitHub Actions for pushes and pull requests.
 
 For an explicitly selected disposable company, the opt-in live smoke test requires a current unattended `readwrite` grant and QuickBooks closed. Replace these example values with the exact configured company key, file path, and company name:
 
@@ -164,6 +166,8 @@ For an explicitly selected disposable company, the opt-in live smoke test requir
 ```
 
 It checks a fresh closed-company authorization proof, backs up the closed QBW (and TLG if present) before writing, and verifies customer add/update/readback plus successful and failed replays. One labeled synthetic customer remains; no accounting transaction is posted. The output directory must be outside Git and holds private backups, requests, responses, and `summary.json`. This test never terminates QuickBooks and is excluded from the offline suite and CI.
+
+The separate [accounting transaction runner](docs/LIVE_ACCOUNTING_TESTS.md) exercises journals, invoices, customer payments, bills, bill payments by check, checks, and deposits in a disposable company. Its 25-step live suite passed with transaction readback, payment links, account balances, and an independent accrual Trial Balance. The guide includes opt-in usage, retained records, private evidence, and guarded resume behavior.
 
 ## License
 
