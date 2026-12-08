@@ -146,6 +146,10 @@ These order tables were written from the QBXML reference and have not been check
 
 The tests are offline. Their companies point at files that do not exist, so they cannot reach QuickBooks.
 
+## License
+
+MIT. See [LICENSE](LICENSE). Free to use, change and share; no warranty.
+
 ## Layout
 
 | Path | Purpose |
