@@ -1,0 +1,151 @@
+# QBD Bridge
+
+Lets an AI agent, script or workflow tool read and write QuickBooks Desktop company files without anyone sitting at QuickBooks.
+
+QuickBooks Desktop has no web API. It has an SDK that accepts QBXML messages over COM, on the same Windows computer, after an Admin approves the calling application inside each company file. QBD Bridge wraps that SDK in three modern interfaces that share one set of tools:
+
+- an **MCP server** (stdio) for AI agents,
+- a **local HTTP API** with a bearer token for scripts and workflow tools,
+- a **command line** for setup and one-off calls.
+
+It needs Windows PowerShell 5.1 and QuickBooks Desktop. There is nothing else to install.
+
+## Status: built, not yet run against QuickBooks
+
+Version 0.1.0. The request building, policy, idempotency, response parsing, MCP and HTTP handling are covered by offline tests that pass. **No part of this has been run against a QuickBooks company file yet.** Specifically unverified:
+
+- the first approval and the closed-QuickBooks proof (`qbd authorize`, `qbd verify`);
+- every live read and write;
+- the field-order tables behind the named operations (see [Named operations](#named-operations));
+- the scheduled task in `install/`.
+
+The session code follows a read-only extractor that is proven on QuickBooks Enterprise 24: same request processor, same unattended-mode preferences, same cleanup order. Write access is new. Prove it on a copy of a company file, or an Intuit sample company, before pointing it at real books.
+
+## How it works
+
+```
+agent / script
+   |  MCP (stdio)  or  HTTP 127.0.0.1  or  CLI
+front end  -- validates the call, answers what it can without QuickBooks
+   |  one JSON line per call, with a timeout
+worker process  -- owns the QuickBooks session
+   |  QBXML over COM (QuickBooks SDK request processor)
+QuickBooks Desktop  -- opens the company file with the approved unattended login
+```
+
+The worker is separate because a QuickBooks SDK call cannot be cancelled, and a dialog in the QuickBooks window can block one forever. If a call passes `requestTimeoutSeconds`, the front end ends the worker and starts a new one for the next call. It never terminates QuickBooks.
+
+## Setup
+
+1. Create the data folder and a starter config:
+
+   ```powershell
+   .\qbd.cmd init
+   ```
+
+   This writes `%LOCALAPPDATA%\QbdBridge\config.json`. Set `QBD_BRIDGE_HOME` to use another folder.
+
+2. Edit the config. List each company file under a short key. Agents use the key; they can never pass a file path.
+
+   ```json
+   {
+     "applicationName": "QBD Agent Bridge",
+     "companies": {
+       "sandbox": { "path": "C:\\QuickBooksTest\\Sandbox Copy.qbw", "access": "readwrite" },
+       "books":   { "path": "\\\\server\\share\\Books.qbw", "access": "read" }
+     }
+   }
+   ```
+
+3. Check the setup. This does not start or contact QuickBooks:
+
+   ```powershell
+   .\qbd.cmd doctor
+   ```
+
+4. Approve the bridge in each company file, once, with the QuickBooks Admin at the computer. See [docs/AUTHORIZATION.md](docs/AUTHORIZATION.md).
+
+   ```powershell
+   .\qbd.cmd authorize -Company sandbox
+   ```
+
+5. Connect an agent. For an MCP client, register this command:
+
+   ```json
+   { "mcpServers": { "quickbooks-desktop": { "command": "C:\\path\\to\\qbd.cmd", "args": ["mcp"] } } }
+   ```
+
+   For HTTP, create a token and start the service:
+
+   ```powershell
+   .\qbd.cmd token-new
+   ```
+
+   ```powershell
+   .\qbd.cmd serve
+   ```
+
+   To keep the HTTP service running across logons, see `install/Register-QbdBridgeTask.ps1`.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `qbd_list_companies` | Configured companies, access level, whether approved. |
+| `qbd_list_operations` | Named operations and their fields. |
+| `qbd_operation` | One named operation, such as `customer.query`, `invoice.add`, `journal_entry.add`, `report.general_detail`. Fields in any order. |
+| `qbd_query` | Any QBXML query or report request. Refuses everything that is not a query. |
+| `qbd_write` | Any QBXML request that adds, changes, voids or deletes. |
+| `qbd_session` | Show or close the session with QuickBooks. |
+
+[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) has the request format, examples and error codes.
+
+## Safeguards for writes
+
+- **Read-only by default.** A company is `access: read` unless the config says `readwrite`. The bridge asks QuickBooks for a read-only grant for read-only companies, so QuickBooks enforces it too.
+- **Default-deny classification.** Only requests whose name ends in `QueryRq` count as reads. Anything else, including request types the bridge has never seen, is treated as a write.
+- **Deletes, voids and merges are off** unless the company has `allowDelete: true`.
+- **Optional allow and deny lists** per company (`allowRequests`, `denyRequests`).
+- **Idempotency keys are required** for every change. A retry with the same key returns the first result instead of posting twice. If a call was sent and no answer came back, the key locks and the bridge reports `outcome_unknown` until someone checks QuickBooks and clears it.
+- **Dry run.** `dryRun: true` returns the exact QBXML without sending it.
+- **Audit log.** Every call is logged to `audit\YYYY-MM.jsonl` in the data folder. For changes, the exact request and response XML are kept too.
+- **No rollback exists in QuickBooks Desktop.** A call with several requests is not a transaction. The bridge defaults to `stopOnError` and warns when a multi-request call partly fails.
+
+The bridge never handles a QuickBooks password, never edits a company file directly, and never terminates a QuickBooks process.
+
+## Named operations
+
+QBXML rejects elements that are out of order. For common requests the bridge holds the order, so the caller can send fields in any order and gets a clear error for an unknown field.
+
+These order tables were written from the QBXML reference and have not been checked against a live QuickBooks. A wrong order makes QuickBooks reject the request with a parse error before it processes anything, so the failure is safe, but expect to correct some tables during first testing. `qbd_query` and `qbd_write` do not depend on the tables.
+
+## Limits
+
+- Runs on the Windows computer that has QuickBooks installed, as the Windows user who approved the application. A grant does not carry over to another user, computer, application name or file path.
+- QuickBooks opens one company file at a time. Calls are serialized. Switching companies closes one and opens the other.
+- A company in `SingleUser` mode is locked to other users while the bridge has it open. `sessionIdleSeconds: 0` (the default) opens and closes around each call.
+- The process bitness must match the QuickBooks request processor. Use `set QBD_BRIDGE_X86=1` before `qbd.cmd` for older 32-bit QuickBooks.
+- Inbound requests are limited to about 2 MB of JSON. Large results are written to `exports\` in the data folder and summarized in the reply.
+- QuickBooks pop-ups (updates, reminders, backup prompts) can block unattended access. The bridge reports a timeout; a person has to dismiss the dialog.
+
+## Tests
+
+```powershell
+& "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Tests.ps1
+```
+
+The tests are offline. Their companies point at files that do not exist, so they cannot reach QuickBooks.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `qbd.cmd`, `qbd.ps1` | Command line entry point. |
+| `QbdBridge/src/Session.ps1` | The only code that talks to QuickBooks. |
+| `QbdBridge/src/Engine.ps1` | Policy, idempotency, audit, tools. |
+| `QbdBridge/src/Qbxml.ps1`, `Operations.ps1` | JSON to QBXML and back; field-order tables. |
+| `QbdBridge/src/Supervisor.ps1` | Worker process and timeout handling. |
+| `QbdBridge/src/Mcp.ps1`, `Http.ps1` | Agent-facing servers. |
+| `QbdBridge/src/Authorize.ps1` | Approval wizard, closed-QuickBooks proof, doctor. |
+| `install/` | Scheduled task for the HTTP service. |
+| `config/config.example.json` | Starter config. |

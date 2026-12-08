@@ -1,0 +1,19 @@
+{
+  "applicationName": "QBD Agent Bridge",
+  "sessionIdleSeconds": 0,
+  "requestTimeoutSeconds": 900,
+  "auditPayloads": "writes",
+  "http": { "port": 8765 },
+  "companies": {
+    "sample-readonly": {
+      "path": "C:\\QuickBooksTest\\Sample Company.qbw",
+      "access": "read"
+    },
+    "sample-readwrite": {
+      "path": "C:\\QuickBooksTest\\Sandbox Copy.qbw",
+      "access": "readwrite",
+      "allowDelete": false,
+      "fileMode": "SingleUser"
+    }
+  }
+}

@@ -1,0 +1,37 @@
+# QuickBooks company data and backups
+*.qbw
+*.QBW
+*.qbb
+*.qbm
+*.qbx
+*.qba
+*.tlg
+*.nd
+*.dsn
+*.des
+*.lgb
+
+# Bridge runtime data, if someone points QBD_BRIDGE_HOME inside the checkout
+/data/
+/QbdBridgeData/
+audit/
+exports/
+idempotency/
+enrollment/
+http-token.bin
+config/config.json
+config.local.json
+
+# Credentials and exports
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+*.xlsx
+*.csv
+
+# Tooling
+.claude/
+*.log
+Thumbs.db
