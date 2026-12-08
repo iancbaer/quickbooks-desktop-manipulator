@@ -23,4 +23,6 @@ Every call is logged in `audit\YYYY-MM.jsonl`: time, Windows user, company, requ
 
 ## Reporting a problem
 
-Open a private issue in this repository or contact the repository owner directly.
+Report a vulnerability privately through this repository's **Security** tab ("Report a vulnerability"). Do not put details of a vulnerability in a public issue.
+
+Never attach a company file, an audit log, an export or a config with real paths to an issue or pull request. Reduce the problem to a made-up example first.

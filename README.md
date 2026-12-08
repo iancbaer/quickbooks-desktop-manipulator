@@ -10,6 +10,16 @@ QuickBooks Desktop has no web API. It has an SDK that accepts QBXML messages ove
 
 It needs Windows PowerShell 5.1 and QuickBooks Desktop. There is nothing else to install.
 
+## Who this is for
+
+Anyone who still keeps books in QuickBooks Desktop and needs to connect it to something newer: an AI agent, an automation platform, a nightly script, another system's API. If you have been exporting reports by hand, or re-keying invoices and bills from another system, this gives that work a programmable interface on your own computer. Your company file never leaves the machine, and no cloud service sits in between.
+
+It is not for QuickBooks Online, which has its own web API.
+
+This is an independent project. It is not affiliated with, endorsed by or supported by Intuit. QuickBooks is a trademark of Intuit Inc. You need your own licensed copy of QuickBooks Desktop.
+
+**It can change your accounting records.** Read [Status](#status-built-not-yet-run-against-quickbooks) and [Safeguards for writes](#safeguards-for-writes) first, back up your company file, and try it on a copy before your real books. It is provided as is, with no warranty.
+
 ## Status: built, not yet run against QuickBooks
 
 Version 0.1.0. The request building, policy, idempotency, response parsing, MCP and HTTP handling are covered by offline tests that pass. **No part of this has been run against a QuickBooks company file yet.** Specifically unverified:
