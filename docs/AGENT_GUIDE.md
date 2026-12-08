@@ -17,6 +17,8 @@ Use this tool when the user has authorized setting up access to the configured c
 
 If already approved, close QuickBooks normally and call `verify`. Otherwise open the exact returned path as QuickBooks Admin, then start `action: "request"`. Complete QuickBooks' normal Application Certificate for the returned application identity, choosing always/unattended access and the intended QuickBooks user. The request waits for the dialog with a timeout, so use an asynchronous tool call or background CLI process if you must also operate the desktop. The bridge does not enter Admin credentials or approve permission dialogs itself.
 
+QuickBooks 2024 may show an *Application permission* dialog whose `yes` field is initially disabled. Open **Learn more about permissions of applications that integrates with QuickBooks**, read the Intuit page, return to QuickBooks, type `yes`, then choose **Continue** and final **Confirm**. Older versions may finish with **Done**. Inspect the current UI; do not treat a disabled field as a typing failure or force-enable it. This flow was observed in Enterprise 24 testing and is described in the [authorization guide](AUTHORIZATION.md#disabled-yes-field-in-quickbooks-2024).
+
 The request returns `PendingVerification`, not authorization. Close QuickBooks normally and call:
 
 ```json
@@ -137,6 +139,8 @@ Failures return `{ "ok": false, "error": { "code", "message", "hint" } }`.
 | `verification_cleanup_failed` | The query succeeded but session cleanup or normal QuickBooks exit did not. | Inspect the reported cleanup errors and QuickBooks window, close normally, and verify again. |
 | `wrong_company_open` | The SDK session path differs from the configured file. | Stop and open the exact configured path. No authorization proof is recorded. |
 | `quickbooks_sdk_error` | QuickBooks refused the connection or the XML; `hresult` and `hint` say why. | `0x80040400` is a QBXML parse error: fix element names or order. Approval errors need `qbd authorize`. |
+
+For SDK error `0x80040440`, the grant may already exist, but the company needs normal QuickBooks complex-password setup before unattended access works. Have the authorized user complete **Sensitive Data Protection Setup** in QuickBooks, without passing the password to the bridge or logs, then close QuickBooks and verify again. Keep `personalData: "NotNeeded"` unless broader access is independently needed and authorized.
 
 ## HTTP
 

@@ -176,6 +176,21 @@ try {
             Assert-Equal $false $script:testClosedOnlyAtOpen
             Assert-Equal $true $config.refuseIfQuickBooksRunning
         }
+        Test-Case 'complex-password SDK error retains its HRESULT and gives an actionable password-safe hint' {
+            $message = "Quickbooks can't return sensitive information, if company file is not protected with a complex password"
+            $exception = [System.Runtime.InteropServices.COMException]::new($message, [Convert]::ToInt32('80040440', 16))
+            $wrapped = [System.Reflection.TargetInvocationException]::new($exception)
+            $errorRecord = [System.Management.Automation.ErrorRecord]::new($wrapped, 'mock-sdk', [System.Management.Automation.ErrorCategory]::NotSpecified, $null)
+            $result = ConvertTo-QbdErrorObject $errorRecord
+            Assert-Equal 'quickbooks_sdk_error' $result.code
+            Assert-Equal '0x80040440' $result.hresult
+            Assert-Equal $message $result.message
+            Assert-Equal $true $result.hint.Contains('Sensitive Data Protection Setup')
+            Assert-Equal $true $result.hint.Contains('qbd verify')
+            Assert-Equal $true $result.hint.Contains('Do not send the password to the bridge or logs')
+            Assert-Equal $true $result.hint.Contains('NotNeeded')
+            Assert-Equal 'NotNeeded' $config.companies['sandbox'].personalData
+        }
     } $testHome
 }
 finally {

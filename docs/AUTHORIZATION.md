@@ -1,6 +1,6 @@
 # Approval and unattended operation
 
-This procedure has not yet been run with this application. It is built on what made a read-only extractor work unattended on QuickBooks Enterprise 24.
+The certificate/request stage was exercised on QuickBooks Enterprise 24 with a dedicated test company on December 8, 2026. See the README for current live-test coverage. The flow also retains the closed-company proof used by a proven read-only extractor.
 
 ## What QuickBooks requires
 
@@ -28,10 +28,16 @@ Run this at the computer, logged on as the Windows user the bridge will run as, 
 The wizard has three steps.
 
 1. **Open the company.** In QuickBooks, open the exact configured path, log in as Admin, single-user mode, and wait for the Home screen.
-2. **Approve.** The bridge connects and QuickBooks shows an *Application Certificate* window. Choose **"Yes, always; allow access even if QuickBooks is not running"**, pick the QuickBooks user the bridge should log in as, then Continue and Done. The bridge checks that the open file is the configured one and reads the company record.
+2. **Approve.** The bridge connects and QuickBooks shows an *Application Certificate* window. Choose **"Yes, always; allow access even if QuickBooks is not running"** and pick the QuickBooks user the bridge should log in as. If the subsequent *Application permission* dialog has a disabled `yes` field, follow the step below before Continue and the final **Confirm** button (older versions may say **Done**). The bridge checks that the open file is the configured one and reads the company record.
 3. **Prove it with QuickBooks closed.** Close QuickBooks yourself. The bridge then opens the company by path with unattended login, reads the company record, closes its session and waits for QuickBooks to exit. Only this step shows that persistent access works; a query against an already-open company does not.
 
 The result is saved in `enrollment\<key>.json` in the data folder and shows in `qbd companies` and `qbd doctor`.
+
+### Disabled `yes` field in QuickBooks 2024
+
+In the Enterprise 24 approval flow observed during testing, the acknowledgment field was disabled until the **Learn more about permissions of applications that integrates with QuickBooks** link was opened. Click that link, read the Intuit page it opens, return to the QuickBooks permission dialog, type `yes`, choose **Continue**, and finish with **Confirm**. This is the normal approval UI; a disabled field is not a failed keystroke or a reason to force-enable the control. Intuit's support team also recommends opening the risk-information link first when this field is greyed out. [Intuit Community troubleshooting](https://quickbooks.intuit.com/community/do-more-with-quickbooks-6/i-can-t-approve-3rd-party-application-283701).
+
+The exact labels vary by version. Inspect the current dialog and confirm the application and requested rights before accepting it. The separate read-only [dialog inspector](../tools/Inspect-QbdAuthorizationDialog.ps1) accepts the QuickBooks process ID and exact observed dialog title, searches that process's top-level and descendant windows, and reports control names and enabled state. An optional `-RootWindowHandle` restricts it to one observed QuickBooks window. It does not click, type, enable controls, or grant access, and is not required for ordinary desktop interaction.
 
 Repeat the proof at any time:
 
@@ -72,8 +78,10 @@ The bridge acts with the permissions of the user chosen in the certificate windo
 ### If approval fails
 
 - **No certificate window appears.** It may be behind other windows; check the taskbar. A dialog already open in QuickBooks also blocks it.
+- **The acknowledgment field is disabled.** Open the permission dialog's risk-information link, return to QuickBooks, then enter `yes` and finish with Continue and Confirm. See the QuickBooks 2024 note above.
 - **"Different file open".** Open the file through the same path as the config, character for character.
 - **Unattended proof fails after approval succeeded.** In QuickBooks, as Admin: Edit > Preferences > Integrated Applications > Company Preferences, select the application, Properties, and confirm "Allow this application to login automatically" is ticked with a user selected. Turning it off, saving both dialogs, then turning it on and saving both again has fixed a stale grant before.
+- **`0x80040440`: complex password required.** The application grant can succeed while closed-company verification fails because the company file's Admin password does not satisfy QuickBooks' sensitive-data protection requirements. This occurred during Enterprise 24 test-company setup even with `personalData: "NotNeeded"`. Open the exact company interactively as Admin and have its authorized user complete QuickBooks' normal **Sensitive Data Protection Setup** with a complex password. Keep that password outside the bridge, commands, configuration, and logs. Close QuickBooks normally and run `qbd verify` again. Do not broaden personal-data access or remove the protection to make verification pass.
 - **Changed `access` from read to readwrite.** Run `authorize` again. If QuickBooks does not offer the new rights, remove the application in Integrated Applications first.
 - **The company blocks all integrated applications.** Untick "Don't allow any applications to access this company file" in the same preferences page.
 

@@ -18,14 +18,18 @@ It is not for QuickBooks Online, which has its own web API.
 
 This is an independent project. It is not affiliated with, endorsed by or supported by Intuit. QuickBooks is a trademark of Intuit Inc. You need your own licensed copy of QuickBooks Desktop.
 
-**It can change your accounting records.** Read [Status](#status-built-not-yet-run-against-quickbooks) and [Safeguards for writes](#safeguards-for-writes) first, back up your company file, and try it on a copy before your real books. It is provided as is, with no warranty.
+**It can change your accounting records.** Read [Status](#status) and [Safeguards for writes](#safeguards-for-writes) first, back up your company file, and try it on a copy before your real books. It is provided as is, with no warranty.
 
-## Status: built, not yet run against QuickBooks
+## Status
 
-Version 0.1.0. The request building, policy, idempotency, response parsing, MCP and HTTP handling are covered by offline tests that pass. **No part of this has been run against a QuickBooks company file yet.** Specifically unverified:
+Version 0.1.0. The offline suite has 62 passing checks covering request building, policy, idempotency, response parsing, authorization, and front-end handling.
 
-- the first approval and the closed-QuickBooks proof (`qbd authorize`, `qbd verify`);
-- every live read and write;
+On December 8, 2026, the bridge completed the normal read/write application approval and a live company-record read in a dedicated **Test Company** on QuickBooks Enterprise 24 (QBXML 18.0). The subsequent closed-QuickBooks proof returned SDK error `0x80040440`: the new company requires a complex Admin password. QuickBooks displayed its normal Sensitive Data Protection Setup on interactive reopening. The bridge retained `VerificationFailed` and did not claim unattended authorization.
+
+**Unattended access and live writes have not yet passed validation.** Complete the company's required password setup, close QuickBooks, and run `qbd verify` before the opt-in live smoke test below. Specifically unverified:
+
+- successful closed-QuickBooks authorization proof (`qbd verify`);
+- live customer add/update/readback and successful/failed write replay;
 - the field-order tables behind the named operations (see [Named operations](#named-operations));
 - the scheduled task in `install/`.
 
@@ -148,6 +152,17 @@ These order tables were written from the QBXML reference and have not been check
 ```
 
 This runs the base tests plus separate write-safety, authorization, and CLI subprocess suites. They cover concurrent retries, failed-result replay, interrupted result persistence, approval verification, timeouts, exit codes, and worker cleanup. Base cases use nonexistent company and SDK paths; regression suites replace SDK/session code with stubs. No QuickBooks installation or company data is needed. The same suite runs on Windows in GitHub Actions for pushes and pull requests.
+
+For an explicitly selected disposable company, the opt-in live smoke test requires a current unattended `readwrite` grant and QuickBooks closed. Replace these example values with the exact configured company key, file path, and company name:
+
+```powershell
+& "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-LiveTests.ps1 `
+  -Company sandbox -ExpectedCompanyPath 'C:\QBD-Test\Test Company.qbw' `
+  -ExpectedCompanyName 'Test Company' -OutputDirectory 'C:\QBD-Test-Evidence' `
+  -AllowLiveWrites
+```
+
+It checks a fresh closed-company authorization proof, backs up the closed QBW (and TLG if present) before writing, and verifies customer add/update/readback plus successful and failed replays. One labeled synthetic customer remains; no accounting transaction is posted. The output directory must be outside Git and holds private backups, requests, responses, and `summary.json`. This test never terminates QuickBooks and is excluded from the offline suite and CI.
 
 ## License
 

@@ -103,7 +103,7 @@ function Get-QbdAuthorizationStatus {
         identity = [ordered]@{ applicationName = $Config.applicationName; appId = $Config.appId; path = $company.path; access = $company.access; personalData = $company.personalData; fileMode = $company.fileMode }
         enrollment = $enrollment
         nextAction = if ($authorized) { 'Ready. Re-run verify with QuickBooks closed whenever fresh proof is needed.' } else { 'If already approved, close QuickBooks normally and call verify. Otherwise open the exact configured path as QuickBooks Admin, then call request. Approve the Application Certificate for this application with always/unattended access, close QuickBooks normally, then call verify.' }
-        approvalInstructions = 'Choose Yes, always; allow access even if QuickBooks is not running, select the intended QuickBooks user, then Continue and Done. Grant personal-data access only if configured and authorized. The bridge does not enter passwords or click permission dialogs.'
+        approvalInstructions = 'Choose Yes, always; allow access even if QuickBooks is not running and select the intended QuickBooks user. If the Application permission dialog has a disabled yes field, click Learn more about permissions of applications that integrates with QuickBooks, read the Intuit page, return to QuickBooks, type yes, then Continue and Confirm (older versions may say Done). Grant personal-data access only if configured and authorized. The bridge does not enter passwords or click permission dialogs.'
     }
 }
 
@@ -200,7 +200,10 @@ function Invoke-QbdAuthorization {
     Write-Host '  - choose "Yes, always; allow access even if QuickBooks is not running";'
     Write-Host '  - pick the QuickBooks user the bridge should log in as;'
     if ($company.personalData -ne 'NotNeeded') { Write-Host '  - tick the box that allows access to personal data;' }
-    Write-Host '  - click Continue, confirm, then Done.'
+    Write-Host '  - if Application permission shows a disabled yes field, click its'
+    Write-Host '    "Learn more about permissions of applications that integrates with QuickBooks" link;'
+    Write-Host '    read the Intuit page, return to QuickBooks, then type yes in the now-enabled field;'
+    Write-Host '  - click Continue, then Confirm (older versions may say Done).'
     Write-Host 'Look for the window in the taskbar if it does not come to the front.'
     Write-Host ''
 

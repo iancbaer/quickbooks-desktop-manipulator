@@ -72,6 +72,7 @@ $script:QbdHResultHints = @{
     '0x8004041C' = 'Likely cause: the application is approved but not allowed to log in automatically. In QuickBooks, open Integrated Applications > Properties for this application and allow automatic login, or rerun "qbd authorize".'
     '0x80040420' = 'The QuickBooks user denied access. Rerun "qbd authorize" and approve the request.'
     '0x80040422' = 'This company needs single-user access but another application is already sharing the file.'
+    '0x80040440' = 'QuickBooks requires a complex company-file password before unattended SDK login. The application certificate may already be approved. Open the exact company as Admin and have its authorized user complete the normal Sensitive Data Protection Setup, then close QuickBooks normally and run qbd verify. Do not send the password to the bridge or logs. Keep personalData set to NotNeeded unless that access is separately required and authorized.'
 }
 
 function ConvertTo-QbdErrorObject {
