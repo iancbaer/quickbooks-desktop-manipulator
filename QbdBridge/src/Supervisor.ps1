@@ -11,6 +11,7 @@
 #   reply   : <id> <ok|err> <JSON>
 
 $script:QbdWorker = $null
+$script:QbdWorkerCallId = $null
 
 function Start-QbdWorkerLoop {
     # Body of "qbd worker". Owns the QuickBooks session and keeps it warm for
@@ -36,6 +37,7 @@ function Start-QbdWorkerLoop {
             try {
                 $message = ConvertFrom-QbdJson $line
                 $id = [string](Get-QbdProp $message 'id' '-')
+                $script:QbdWorkerCallId = $id
                 $output = @(Invoke-QbdTool -Config $Config -Name ([string](Get-QbdProp $message 'tool')) -Arguments (Get-QbdProp $message 'arguments') -KeepSession $keep)
                 $json = [string]$output[-1]
                 $status = if ([bool](Get-QbdProp (ConvertFrom-QbdJson $json) 'ok' $false)) { 'ok' } else { 'err' }
@@ -44,6 +46,7 @@ function Start-QbdWorkerLoop {
             catch {
                 $writer.WriteLine("$id err " + (ConvertTo-QbdJson ([ordered]@{ ok = $false; error = (ConvertTo-QbdErrorObject $_) })))
             }
+            finally { $script:QbdWorkerCallId = $null }
         }
     }
     finally { [void](Close-QbdSession -Config $Config) }
@@ -111,17 +114,31 @@ function Invoke-QbdWorkerCall {
                 message = "QuickBooks did not answer within $($Config.requestTimeoutSeconds) seconds. The bridge worker was restarted; QuickBooks itself was not touched."
                 hint    = 'A dialog may be open in the QuickBooks window. If this call changed data, its outcome is unknown: query QuickBooks before retrying.'
             }
+            Complete-QbdInterruptedVerification $Config $Tool $Arguments $id $error_
             return @{ Ok = $false; Json = (ConvertTo-QbdJson ([ordered]@{ ok = $false; error = $error_ })) }
         }
         $line = $pending.Result
         if ($null -eq $line) {
             Stop-QbdWorker
             $error_ = [ordered]@{ code = 'worker_exited'; message = 'The bridge worker process ended before answering.'; hint = 'If this call changed data, query QuickBooks before retrying.' }
+            Complete-QbdInterruptedVerification $Config $Tool $Arguments $id $error_
             return @{ Ok = $false; Json = (ConvertTo-QbdJson ([ordered]@{ ok = $false; error = $error_ })) }
         }
         $parts = $line.Split(' ', 3)
         if ($parts.Count -eq 3 -and $parts[0] -eq $id) { return @{ Ok = ($parts[1] -eq 'ok'); Json = $parts[2] } }
         # Anything else is stray output from the worker; ignore it and keep reading.
+    }
+}
+
+function Complete-QbdInterruptedVerification {
+    param($Config, [string]$Tool, $Arguments, [string]$AttemptId, $ErrorObject)
+    if ($Tool -ne 'qbd_authorization' -or (Get-QbdProp $Arguments 'action' 'status') -ne 'verify') { return }
+    try {
+        [void](Set-QbdVerificationFailure $Config ([string](Get-QbdProp $Arguments 'company')) $AttemptId $ErrorObject)
+    }
+    catch {
+        # Keep the original timeout/exit response even if metadata cannot be saved.
+        $ErrorObject.hint += ' Authorization failure metadata could not be saved; inspect enrollment status before retrying.'
     }
 }
 

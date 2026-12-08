@@ -114,14 +114,50 @@ function Remove-QbdIdempotencyRecord {
     finally { Exit-QbdIdempotencyLock $lock }
 }
 
+function Enter-QbdEnrollmentLock {
+    # Protect short metadata updates, never the blocking SDK call itself.
+    param($Config, [string]$CompanyKey)
+    [void](Get-QbdCompany $Config $CompanyKey)
+    $path = [IO.Path]::GetFullPath((Join-Path $Config.home "enrollment\$CompanyKey.json")).ToLowerInvariant()
+    $mutex = New-Object Threading.Mutex($false, ('Global\QbdBridge.Enrollment.' + (Get-QbdSha256 $path)))
+    try {
+        try { $held = $mutex.WaitOne([Math]::Max(0, [int]$Config.lockWaitSeconds * 1000)) }
+        catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw (New-QbdError 'enrollment_busy' 'Another process is updating company authorization metadata. Retry after it completes.') }
+        return $mutex
+    }
+    catch { $mutex.Dispose(); throw }
+}
+
+function Exit-QbdEnrollmentLock {
+    param([Threading.Mutex]$Lock)
+    try { $Lock.ReleaseMutex() }
+    finally { $Lock.Dispose() }
+}
+
 function Get-QbdEnrollment {
     param($Config, [string]$CompanyKey)
-    $path = Join-Path $Config.home "enrollment\$CompanyKey.json"
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
-    return (ConvertFrom-QbdJson ([IO.File]::ReadAllText($path)))
+    $lock = Enter-QbdEnrollmentLock $Config $CompanyKey
+    try {
+        $path = Join-Path $Config.home "enrollment\$CompanyKey.json"
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+        return (ConvertFrom-QbdJson ([IO.File]::ReadAllText($path)))
+    }
+    finally { Exit-QbdEnrollmentLock $lock }
 }
 
 function Set-QbdEnrollment {
     param($Config, [string]$CompanyKey, [System.Collections.IDictionary]$Record)
-    Write-QbdTextFile -Path (Join-Path $Config.home "enrollment\$CompanyKey.json") -Text (ConvertTo-QbdJson $Record)
+    $lock = Enter-QbdEnrollmentLock $Config $CompanyKey
+    try {
+        $path = Join-Path $Config.home "enrollment\$CompanyKey.json"
+        $temporaryPath = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            Write-QbdTextFile -Path $temporaryPath -Text (ConvertTo-QbdJson $Record)
+            if ([IO.File]::Exists($path)) { [IO.File]::Replace($temporaryPath, $path, [NullString]::Value) }
+            else { [IO.File]::Move($temporaryPath, $path) }
+        }
+        finally { if ([IO.File]::Exists($temporaryPath)) { [IO.File]::Delete($temporaryPath) } }
+    }
+    finally { Exit-QbdEnrollmentLock $lock }
 }

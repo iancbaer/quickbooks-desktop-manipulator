@@ -29,7 +29,15 @@ function Invoke-FixtureCli {
     param([string]$Command = 'call', [string]$Tool = 'qbd_query', [string]$Scenario = 'success', [switch]$RequestOnly)
     $testHome = Join-Path $fixtureRoot ([guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($testHome)
-    [IO.File]::WriteAllText((Join-Path $testHome 'config.json'), '{"requestTimeoutSeconds":1,"sessionIdleSeconds":30,"companies":{}}', $utf8)
+    # Give the real authorization path time to persist its attempt before the
+    # deliberate stall/exit; one second can expire during worker startup on CI.
+    $timeoutSeconds = if ($Scenario -in @('verify_block', 'verify_exit')) { 5 } else { 1 }
+    [IO.File]::WriteAllText((Join-Path $testHome 'config.json'), ('{"requestTimeoutSeconds":' + $timeoutSeconds + ',"sessionIdleSeconds":30,"companies":{"sandbox":{"path":"C:\\QbdTest\\Test Company.qbw"}}}'), $utf8)
+    $enrollmentPath = Join-Path $testHome 'enrollment\sandbox.json'
+    if ($Scenario -in @('verify_block', 'verify_exit')) {
+        [void][IO.Directory]::CreateDirectory((Split-Path $enrollmentPath -Parent))
+        [IO.File]::WriteAllText($enrollmentPath, '{"status":"VerificationFailed","verificationFailedAt":"old-attempt-time","verificationError":{"code":"old_password_error"}}', $utf8)
+    }
     $argumentsFile = Join-Path $testHome 'arguments.json'
     [IO.File]::WriteAllText($argumentsFile, ('{"scenario":"' + $Scenario + '"}'), $utf8)
     $startInfo = New-Object Diagnostics.ProcessStartInfo
@@ -43,6 +51,7 @@ function Invoke-FixtureCli {
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.EnvironmentVariables['QBD_BRIDGE_HOME'] = $testHome
+    $startInfo.EnvironmentVariables['QBD_FIXTURE_SCENARIO'] = $Scenario
     $process = [Diagnostics.Process]::Start($startInfo)
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
@@ -66,6 +75,7 @@ function Invoke-FixtureCli {
             WorkerStarted = Test-Path -LiteralPath $workerPidFile
             WorkerAlive = $workerAlive
             CleanedUp = Test-Path -LiteralPath (Join-Path $testHome 'closed.marker')
+            Enrollment = if (Test-Path -LiteralPath $enrollmentPath) { ConvertFrom-Json ([IO.File]::ReadAllText($enrollmentPath)) } else { $null }
         }
     }
     finally {
@@ -97,6 +107,9 @@ function Invoke-QbdTool {
         return '{"ok":true,"status":"not_authorized"}'
     }
     Write-QbdTextFile -Path (Join-Path $Config.home 'worker.pid') -Text ([string]$PID)
+    if ($Name -eq 'qbd_authorization' -and $env:QBD_FIXTURE_SCENARIO -in @('verify_block', 'verify_exit')) {
+        return (ConvertTo-QbdJson (Invoke-QbdAuthorizationAction $Config ([string](Get-QbdProp $Arguments 'company')) 'verify'))
+    }
     $scenario = [string](Get-QbdProp $Arguments 'scenario' 'success')
     if ($scenario -eq 'block') { Start-Sleep -Seconds 60 }
     if ($scenario -eq 'throw') { throw (New-QbdError 'test_worker_error' 'Synthetic worker failure.' 'Preserve this hint.') }
@@ -109,6 +122,13 @@ function Invoke-QbdTool {
 '@
     $stubSession = @'
 function Get-QbdSessionInfo { return @{ open = $false; idleSeconds = 0 } }
+function Get-QbdQuickBooksProcesses { return @() }
+function Open-QbdSession {
+    param($Config, $Company)
+    if ($env:QBD_FIXTURE_SCENARIO -eq 'verify_exit') { [Environment]::Exit(42) }
+    if ($env:QBD_FIXTURE_SCENARIO -eq 'verify_block') { Start-Sleep -Seconds 60 }
+    throw 'Unexpected session request in offline fixture.'
+}
 function Close-QbdSession {
     param($Config)
     if (Test-Path -LiteralPath (Join-Path $Config.home 'block-cleanup.marker')) { Start-Sleep -Seconds 60 }
@@ -171,6 +191,23 @@ function Close-QbdSession {
         Assert-Equal 'sandbox' $r.Result.company 'Company'
         Assert-Equal $true $r.WorkerStarted 'Worker started'
         Assert-Equal $true $r.CleanedUp 'Graceful cleanup'
+    }
+    Test-Case 'verification timeout replaces pending state and stale password diagnostics' {
+        $r = Invoke-FixtureCli -Command verify -Scenario verify_block
+        Assert-Equal 1 $r.ExitCode 'Exit code'
+        Assert-Equal 'timeout' $r.Result.error.code 'Error code'
+        Assert-Equal 'VerificationFailed' $r.Enrollment.status 'Enrollment status'
+        Assert-Equal 'timeout' $r.Enrollment.verificationError.code 'Enrollment error'
+        Assert-Equal $false ([string]::IsNullOrWhiteSpace($r.Enrollment.verificationAttemptId)) 'Attempt ID absent'
+        Assert-Equal $false $r.WorkerAlive 'Worker still alive'
+    }
+    Test-Case 'verification worker exit records an interrupted proof as failed' {
+        $r = Invoke-FixtureCli -Command verify -Scenario verify_exit
+        Assert-Equal 1 $r.ExitCode 'Exit code'
+        Assert-Equal 'worker_exited' $r.Result.error.code 'Error code'
+        Assert-Equal 'VerificationFailed' $r.Enrollment.status 'Enrollment status'
+        Assert-Equal 'worker_exited' $r.Enrollment.verificationError.code 'Enrollment error'
+        Assert-Equal $false $r.WorkerAlive 'Worker still alive'
     }
     Test-Case 'RequestOnly authorization does not wait for console input' {
         $r = Invoke-FixtureCli -Command authorize -RequestOnly

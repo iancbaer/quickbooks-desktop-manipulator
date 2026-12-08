@@ -34,8 +34,10 @@ function Invoke-QbdColdProof {
         $name = Invoke-QbdCompanyProbe $session
     }
     finally { $closed = Close-QbdSession -Config $Config }
-    if (@($closed.errors).Count -gt 0 -or $closed.quickBooksExited -ne $true) {
-        $details = if (@($closed.errors).Count -gt 0) { @($closed.errors) -join '; ' } else { 'none reported' }
+    # Windows PowerShell 5.1 cannot wrap List[object] in @(...): its dynamic
+    # array binder throws even for an empty list returned by Close-QbdSession.
+    if ($closed.errors.Count -gt 0 -or $closed.quickBooksExited -ne $true) {
+        $details = if ($closed.errors.Count -gt 0) { $closed.errors -join '; ' } else { 'none reported' }
         throw (New-QbdError 'verification_cleanup_failed' ("The unattended query succeeded, but clean shutdown was not proven. QuickBooks exited: $($closed.quickBooksExited). Cleanup errors: $details") 'Inspect QuickBooks for a dialog, close it normally, then verify again. This attempt is not recorded as Authorized.')
     }
     return [ordered]@{
@@ -48,7 +50,7 @@ function Invoke-QbdColdProof {
 }
 
 function Save-QbdEnrollmentRecord {
-    param($Config, $Company, $Proof, [string]$Status, [string]$AuthorizedAt)
+    param($Config, $Company, $Proof, [string]$Status, [string]$AuthorizedAt, [string]$VerificationAttemptId)
     if ($Status -eq 'Authorized' -and -not $Proof.startedClosed) { throw (New-QbdError 'cold_proof_required' 'Authorized status requires a successful proof started with QuickBooks closed.') }
     $record = [ordered]@{
         status          = $Status
@@ -67,8 +69,39 @@ function Save-QbdEnrollmentRecord {
         windowsUser     = "$env:USERDOMAIN\$env:USERNAME"
         computer        = $env:COMPUTERNAME
     }
-    Set-QbdEnrollment $Config $Company.key $record
+    $lock = Enter-QbdEnrollmentLock $Config $Company.key
+    try {
+        if ($VerificationAttemptId) {
+            $current = Get-QbdEnrollment $Config $Company.key
+            if ((Get-QbdProp $current 'status') -ne 'VerificationPending' -or
+                (Get-QbdProp $current 'verificationAttemptId') -cne $VerificationAttemptId) {
+                throw (New-QbdError 'verification_superseded' 'A newer authorization attempt replaced this verification. Inspect current status before continuing.')
+            }
+        }
+        Set-QbdEnrollment $Config $Company.key $record
+    }
+    finally { Exit-QbdEnrollmentLock $lock }
     return $record
+}
+
+function Set-QbdVerificationFailure {
+    # The supervisor can finish a terminated worker's attempt, but must never
+    # overwrite a newer verification or a completed proof from another process.
+    param($Config, [string]$CompanyKey, [string]$AttemptId, $ErrorObject)
+    $lock = Enter-QbdEnrollmentLock $Config $CompanyKey
+    try {
+        $current = Get-QbdEnrollment $Config $CompanyKey
+        if (-not $AttemptId -or (Get-QbdProp $current 'status') -ne 'VerificationPending' -or
+            (Get-QbdProp $current 'verificationAttemptId') -cne $AttemptId) { return $false }
+        $record = [ordered]@{}
+        foreach ($entry in (Get-QbdMapEntries $current)) { $record[$entry.Key] = $entry.Value }
+        $record.status = 'VerificationFailed'
+        $record.verificationFailedAt = (Get-Date).ToUniversalTime().ToString('o')
+        $record.verificationError = $ErrorObject
+        Set-QbdEnrollment $Config $CompanyKey $record
+        return $true
+    }
+    finally { Exit-QbdEnrollmentLock $lock }
 }
 
 function Assert-QbdCompanyPath {
@@ -153,29 +186,34 @@ function Invoke-QbdVerification {
     # "qbd verify": repeat the cold proof for a company that is already approved.
     param($Config, [string]$CompanyKey)
     $company = Get-QbdCompany $Config $CompanyKey
-    $previous = Get-QbdEnrollment $Config $CompanyKey
+    $attemptId = if ($script:QbdWorkerCallId) { $script:QbdWorkerCallId } else { [guid]::NewGuid().ToString('N') }
     # Write before any blocking SDK call. If the worker is terminated on timeout,
     # an older success must not remain advertised as a fresh/current proof.
-    $record = [ordered]@{ company = $CompanyKey; path = $company.path; applicationName = $Config.applicationName }
-    if ($previous) {
-        foreach ($entry in (Get-QbdMapEntries $previous)) { $record[$entry.Key] = $entry.Value }
+    $lock = Enter-QbdEnrollmentLock $Config $CompanyKey
+    try {
+        $previous = Get-QbdEnrollment $Config $CompanyKey
+        $record = [ordered]@{ company = $CompanyKey; path = $company.path; applicationName = $Config.applicationName }
+        if ($previous) {
+            foreach ($entry in (Get-QbdMapEntries $previous)) { $record[$entry.Key] = $entry.Value }
+        }
+        $record.Remove('verificationFailedAt')
+        $record.Remove('verificationError')
+        $record.status = 'VerificationPending'
+        $record.verificationAttemptId = $attemptId
+        $record.verificationStartedAt = (Get-Date).ToUniversalTime().ToString('o')
+        Set-QbdEnrollment $Config $CompanyKey $record
     }
-    $record.status = 'VerificationPending'
-    $record.verificationStartedAt = (Get-Date).ToUniversalTime().ToString('o')
-    Set-QbdEnrollment $Config $CompanyKey $record
+    finally { Exit-QbdEnrollmentLock $lock }
     try { $proof = Invoke-QbdColdProof -Config $Config -Company $company }
     catch {
         $failure = $_
         # Retain earlier proof as historical evidence, but never let a failed
         # fresh verification continue advertising that enrollment as current.
-        $record.status = 'VerificationFailed'
-        $record.verificationFailedAt = (Get-Date).ToUniversalTime().ToString('o')
-        $record.verificationError = ConvertTo-QbdErrorObject $failure
-        Set-QbdEnrollment $Config $CompanyKey $record
+        [void](Set-QbdVerificationFailure $Config $CompanyKey $attemptId (ConvertTo-QbdErrorObject $failure))
         throw $failure
     }
     $authorizedAt = [string](Get-QbdProp $previous 'authorizedAt' '')
-    return (Save-QbdEnrollmentRecord -Config $Config -Company $company -Proof $proof -Status 'Authorized' -AuthorizedAt $authorizedAt)
+    return (Save-QbdEnrollmentRecord -Config $Config -Company $company -Proof $proof -Status 'Authorized' -AuthorizedAt $authorizedAt -VerificationAttemptId $attemptId)
 }
 
 function Invoke-QbdAuthorization {

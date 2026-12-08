@@ -41,6 +41,7 @@ try {
         $script:testCleanupErrors = @()
         $script:testExited = $true
         $script:testPath = $config.companies['sandbox'].path
+        $script:testNativeCloseSession = ${function:Close-QbdSession}
         function script:Get-QbdQuickBooksProcesses { if ($script:testRunning) { return @('mock-process') }; return @() }
         function script:Open-QbdSession {
             param($Config, $Company, [switch]$UseOpenCompany)
@@ -59,7 +60,14 @@ try {
         function script:Close-QbdSession {
             param($Config, [switch]$SkipExitWait)
             $script:testCloseCount++
-            return @{ errors = @($script:testCleanupErrors); quickBooksExited = $script:testExited }
+            # Obtain the actual production report without a session or SDK.
+            # Preserve its List[object] rather than hiding the PS5.1 binder bug
+            # behind an array-shaped mock.
+            $report = & $script:testNativeCloseSession -Config $Config -SkipExitWait
+            foreach ($message in $script:testCleanupErrors) { $report.errors.Add($message) }
+            $report.hadSession = $true
+            $report.quickBooksExited = $script:testExited
+            return $report
         }
         Test-Case 'status returns exact configured identity without opening a session' {
             $result = Invoke-QbdAuthorizationAction $config 'sandbox' 'status'
@@ -115,11 +123,23 @@ try {
             Assert-Equal 'Authorized' $result.status
             Assert-Equal $true $result.coldProofFromClosed
             Assert-Equal 'VerificationPending' $script:testEnrollmentAtOpen.status
+            Assert-Equal '' (Get-QbdProp $script:testEnrollmentAtOpen 'verificationError')
+            Assert-Equal '' (Get-QbdProp $script:testEnrollmentAtOpen 'verificationFailedAt')
+            Assert-Equal $false ([string]::IsNullOrWhiteSpace($script:testEnrollmentAtOpen.verificationAttemptId))
             Assert-Equal $false (Test-QbdEnrollmentCurrent $config $config.companies['sandbox'] $script:testEnrollmentAtOpen)
             Assert-Equal $before $result.authorizedAt
             Assert-Equal $true (Get-QbdAuthorizationStatus $config 'sandbox').authorized
             $listed = ConvertFrom-QbdJson (Invoke-QbdTool $config 'qbd_list_companies' $null)
             Assert-Equal $true $listed.companies[0].authorized
+        }
+        Test-Case 'cold proof accepts the production generic cleanup list and serializes it as an array' {
+            $nativeReport = & $script:testNativeCloseSession -Config $config -SkipExitWait
+            Assert-Equal $true ($nativeReport.errors -is [System.Collections.Generic.List[object]])
+            Assert-Equal 0 $nativeReport.errors.Count
+            $proof = Invoke-QbdColdProof $config $config.companies['sandbox']
+            Assert-Equal $true $proof.startedClosed
+            Assert-Equal 0 $proof.cleanupErrors.Count
+            Assert-Equal $true (ConvertTo-QbdJson $proof).Contains('"cleanupErrors":[]')
         }
         Test-Case 'changed approval identities never reuse a prior authorization flag' {
             $company = $config.companies['sandbox']
@@ -166,6 +186,27 @@ try {
             Assert-Equal 'Authorized' $result.status
             Assert-Equal $true (Get-QbdAuthorizationStatus $config 'sandbox').authorized
             Assert-Equal '' (Get-QbdProp (Get-QbdEnrollment $config 'sandbox') 'verificationError')
+        }
+        Test-Case 'late timeout cannot replace a completed proof or a newer pending attempt' {
+            $errorObject = @{ code = 'timeout'; message = 'Old worker timed out.' }
+            Assert-Equal $false (Set-QbdVerificationFailure $config 'sandbox' 'old-attempt' $errorObject)
+            Assert-Equal $true (Get-QbdAuthorizationStatus $config 'sandbox').authorized
+            Set-QbdEnrollment $config 'sandbox' ([ordered]@{ status = 'VerificationPending'; verificationAttemptId = 'new-attempt' })
+            Assert-Equal $false (Set-QbdVerificationFailure $config 'sandbox' 'old-attempt' $errorObject)
+            Assert-Equal 'VerificationPending' (Get-QbdEnrollment $config 'sandbox').status
+            Assert-Equal 'new-attempt' (Get-QbdEnrollment $config 'sandbox').verificationAttemptId
+            Assert-Equal $true (Set-QbdVerificationFailure $config 'sandbox' 'new-attempt' $errorObject)
+            Assert-Equal 'VerificationFailed' (Get-QbdEnrollment $config 'sandbox').status
+            Assert-Equal 'timeout' (Get-QbdEnrollment $config 'sandbox').verificationError.code
+            Assert-Equal $false (Get-QbdAuthorizationStatus $config 'sandbox').authorized
+        }
+        Test-Case 'late successful proof cannot overwrite a newer verification attempt' {
+            Set-QbdEnrollment $config 'sandbox' ([ordered]@{ status = 'VerificationPending'; verificationAttemptId = 'new-attempt' })
+            $proof = @{ startedClosed = $true; companyName = 'Test Company'; qbxmlVersion = '16.0' }
+            Assert-ErrorCode 'verification_superseded' { Save-QbdEnrollmentRecord $config $config.companies['sandbox'] $proof 'Authorized' '' 'old-attempt' }
+            Assert-Equal 'new-attempt' (Get-QbdEnrollment $config 'sandbox').verificationAttemptId
+            Assert-Equal $false (Get-QbdAuthorizationStatus $config 'sandbox').authorized
+            [void](Invoke-QbdAuthorizationAction $config 'sandbox' 'verify')
         }
         Test-Case 'approval allows the open Admin company without relaxing the ordinary closed-only preference' {
             $config.refuseIfQuickBooksRunning = $true
